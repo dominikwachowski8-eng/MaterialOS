@@ -351,6 +351,63 @@ def assistant_page(win):
     gh.add(clr); p.add(gh)
     return p
 
+def update_page(win):
+    p = page("System update")
+    hero = Adw.StatusPage(icon_name="software-update-available-symbolic", title="Checking for updates…")
+    p_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=24, margin_end=24)
+    bar = Gtk.ProgressBar(visible=False, show_text=True)
+    notes = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label"], visible=False)
+    btn = Gtk.Button(label="Update now", css_classes=["suggested-action", "pill"], halign=Gtk.Align.CENTER, visible=False)
+    for w in (notes, bar, btn): p_box.append(w)
+    g = Adw.PreferencesGroup(); g.add(hero); g.add(p_box); p.add(g)
+    g2 = Adw.PreferencesGroup()
+    sysup = Adw.SwitchRow(title="Also update system packages", subtitle="Runs a full Arch Linux upgrade (pacman -Syu) after the MaterialOS update", active=True)
+    again = Adw.ActionRow(title="Check again", activatable=True); again.add_suffix(Gtk.Image(icon_name="view-refresh-symbolic"))
+    undo = Adw.ActionRow(title="Undo the last update", subtitle="Puts back the MaterialOS files from before it", activatable=True)
+    for w in (sysup, again, undo): g2.add(w)
+    p.add(g2)
+
+    def show(out):
+        try: r = json.loads(out)
+        except ValueError: r = {"error": "Couldn’t check for updates"}
+        cur = r.get("current", "?")
+        if r.get("error"):
+            hero.set_title(f"MaterialOS {cur}"); hero.set_description(r["error"]); btn.set_visible(False); notes.set_visible(False)
+        elif r.get("available"):
+            hero.set_icon_name("software-update-available-symbolic")
+            hero.set_title(f"MaterialOS {r['latest']} is available"); hero.set_description(f"You have {cur}")
+            notes.set_label(r.get("notes") or ""); notes.set_visible(bool(r.get("notes"))); btn.set_visible(True)
+        else:
+            hero.set_icon_name("emblem-ok-symbolic"); hero.set_title("You’re up to date"); hero.set_description(f"MaterialOS {cur}")
+            btn.set_visible(False); notes.set_visible(False)
+    def check(*_):
+        hero.set_title("Checking for updates…"); hero.set_description(""); bg(["materialos-update", "--check"], show)
+    def run(args, done_msg):
+        btn.set_sensitive(False); bar.set_visible(True); bar.set_fraction(0.02); bar.set_text("Waiting for your password…")
+        proc = subprocess.Popen(["pkexec", "/usr/local/bin/materialos-update"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def read():
+            for line in proc.stdout:
+                try: st = json.loads(line)
+                except ValueError: continue
+                GLib.idle_add(lambda st=st: (bar.set_fraction(st["progress"] / 100), bar.set_text(st["step"])))
+            err = proc.stderr.read().strip(); code = proc.wait()
+            def end():
+                btn.set_sensitive(True)
+                if code == 0:
+                    bar.set_text(done_msg); check()
+                    subprocess.Popen(["notify-send", "-a", "System update", done_msg, "Your desktop reloads now. Restart to finish system package updates."])
+                    subprocess.Popen(["sh", "-c", "pkill -u \"$(id -u)\" -x quickshell; sleep 1; setsid quickshell -c materialos >/dev/null 2>&1 &"])
+                else:
+                    bar.set_text("Update failed" if code != 126 else "Cancelled")
+                    if err and code != 126: notes.set_label(err.splitlines()[-1]); notes.set_visible(True)
+            GLib.idle_add(end)
+        threading.Thread(target=read, daemon=True).start()
+    btn.connect("clicked", lambda *_: run(["--apply"] + (["--system"] if sysup.get_active() else []), "Update installed"))
+    again.connect("activated", check)
+    undo.connect("activated", lambda *_: run(["--rollback"], "Previous version restored"))
+    check()
+    return p
+
 def lockscreen_page(win):
     p = page("Lock screen")
     cfg = {"STYLE": "stacked", "COLOR": "primary", "SIZE": "M", "DATE": "1", "GLANCE": "1"}
@@ -409,6 +466,7 @@ CATEGORIES = [
     ("sound", "Sound", "Volume, output, microphone", "audio-speakers-symbolic", sound_page),
     ("assistant", "Assistant", "Google AI, local model, history", "starred-symbolic", assistant_page),
     ("apps", "Apps", "Default apps, all apps", "view-app-grid-symbolic", apps_page),
+    ("update", "System update", "MaterialOS updates and system packages", "software-update-available-symbolic", update_page),
     ("about", "About", "Device name, system info", "help-about-symbolic", about_page),
 ]
 

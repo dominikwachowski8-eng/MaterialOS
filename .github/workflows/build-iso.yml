@@ -1,6 +1,9 @@
 # Builds the MaterialOS ISO on GitHub's servers (no Linux PC needed).
-# Upload this folder to a GitHub repository, open the Actions tab, pick "Build MaterialOS ISO" → Run workflow.
-# When it finishes (about 40 minutes), download the ISO from the run's Artifacts section.
+#
+# Test build:  Actions → "Build MaterialOS ISO" → Run workflow. Download the ISO from the run's Artifacts.
+# Release an update:  bump VERSION, commit, then push a tag:  git tag v0.2.0 && git push origin v0.2.0
+#   → a GitHub release with the new ISO and materialos-update.tar.gz. Installed PCs see it within a day
+#     (notification + Settings → System update).
 name: Build MaterialOS ISO
 
 on:
@@ -8,10 +11,15 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: write
+
 jobs:
   iso:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      MATERIALOS_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
     steps:
       - name: Free disk space
         run: |
@@ -20,15 +28,36 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Build in an Arch Linux container
+      - name: Work out the version
         run: |
-          docker run --rm --privileged -v "$PWD:/src" archlinux:latest bash -euxc '
+          v="${MATERIALOS_VERSION#v}"; [ -n "$v" ] || v="$(cat VERSION)-dev"
+          echo "MATERIALOS_VERSION=$v" >> "$GITHUB_ENV"
+          echo "Building MaterialOS $v"
+
+      - name: Update bundle (what installed PCs download)
+        run: |
+          mkdir -p bundle/root/usr/local bundle/root/usr/share bundle/packages
+          cp -a airootfs/usr/local/bin bundle/root/usr/local/
+          cp -a airootfs/etc bundle/root/
+          cp -a airootfs/usr/share/. bundle/root/usr/share/
+          BG=bundle/root/usr/share/backgrounds/materialos
+          ls "$BG"/*.{jpg,png} >/dev/null 2>&1 || python3 scripts/gen-wallpapers.py "$BG"
+          echo "$MATERIALOS_VERSION" > bundle/root/etc/materialos/version
+          cp packages/*.txt bundle/packages/
+          echo "$MATERIALOS_VERSION" > bundle/VERSION
+          mkdir -p out
+          tar -C bundle -czf out/materialos-update.tar.gz .
+          (cd out && sha256sum materialos-update.tar.gz > materialos-update.tar.gz.sha256)
+
+      - name: Build the ISO in an Arch Linux container
+        run: |
+          docker run --rm --privileged -e MATERIALOS_VERSION -v "$PWD:/src" archlinux:latest bash -euxc '
             pacman -Syu --noconfirm --needed archiso git base-devel python sudo
             useradd -m builder
             echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
             cp -r /src /home/builder/MaterialOS && chown -R builder: /home/builder/MaterialOS
-            sudo -u builder sudo bash /home/builder/MaterialOS/iso/build.sh
-            mkdir -p /src/out && cp /home/builder/MaterialOS/out/*.iso /src/out/
+            sudo -u builder sudo --preserve-env=MATERIALOS_VERSION bash /home/builder/MaterialOS/iso/build.sh
+            cp /home/builder/MaterialOS/out/*.iso /src/out/
           '
 
       - uses: actions/upload-artifact@v4
@@ -37,8 +66,13 @@ jobs:
           path: out/*.iso
           compression-level: 0
 
-      - name: Attach to release (tag builds)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish the release (tag builds)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/*.iso
+          name: MaterialOS ${{ env.MATERIALOS_VERSION }}
+          generate_release_notes: true
+          files: |
+            out/*.iso
+            out/materialos-update.tar.gz
+            out/materialos-update.tar.gz.sha256

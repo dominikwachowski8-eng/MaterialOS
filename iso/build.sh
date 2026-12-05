@@ -33,8 +33,9 @@ sort -u -o "$PROFILE/packages.x86_64" "$PROFILE/packages.x86_64"
 # 3. overlay, plymouth assets, branding
 cp -a "$ROOT/airootfs/." "$PROFILE/airootfs/"
 python3 "$ROOT/scripts/gen-plymouth-assets.py" "$PROFILE/airootfs/usr/share/plymouth/themes/materialos"
-[ -n "$(ls "$PROFILE/airootfs/usr/share/backgrounds/materialos/"*.jpg 2>/dev/null)" ] || \
-  { echo "!! put at least one wallpaper .jpg in airootfs/usr/share/backgrounds/materialos/"; exit 1; }
+BG="$PROFILE/airootfs/usr/share/backgrounds/materialos"
+# no wallpapers of your own? render the built-in ones
+[ -n "$(ls "$BG/"*.{jpg,png} 2>/dev/null)" ] || python3 "$ROOT/scripts/gen-wallpapers.py" "$BG"
 sed -i 's/^iso_name=.*/iso_name="materialos"/; s/^iso_label=.*/iso_label="MATERIALOS_$(date +%Y%m)"/;
         s/^iso_publisher=.*/iso_publisher="MaterialOS"/; s/^iso_application=.*/iso_application="MaterialOS Live"/' "$PROFILE/profiledef.sh"
 cat >> "$PROFILE/profiledef.sh" <<'PERMS'
@@ -44,6 +45,7 @@ file_permissions+=(
   ["/usr/local/bin/materialos-setup-live"]="0:0:755"
   ["/usr/local/bin/materialos-create-user"]="0:0:755"
   ["/usr/local/bin/materialos-ai"]="0:0:755"
+  ["/usr/local/bin/materialos-update"]="0:0:755"
   ["/usr/local/bin/materialos-lockstyle"]="0:0:755"
   ["/usr/local/bin/materialos-hyprfmt"]="0:0:755"
   ["/usr/local/bin/materialos-glance"]="0:0:755"
@@ -82,6 +84,10 @@ ln -sf /etc/systemd/system/materialos-setup-live.service "$W/multi-user.target.w
 ln -sf /etc/systemd/system/materialos-flathub.service "$W/multi-user.target.wants/"
 ln -sf /etc/systemd/system/materialos-drivers.service "$W/multi-user.target.wants/"
 for s in cups power-profiles-daemon fwupd-refresh.timer; do ln -sf /usr/lib/systemd/system/$s* "$W/multi-user.target.wants/" 2>/dev/null; done
+mkdir -p "$PROFILE/airootfs/etc/systemd/user/timers.target.wants"
+ln -sf /etc/systemd/user/materialos-update-check.timer "$PROFILE/airootfs/etc/systemd/user/timers.target.wants/"
+# version this ISO ships; updates compare against it
+echo "${MATERIALOS_VERSION:-$(cat "$ROOT/VERSION")}" > "$PROFILE/airootfs/etc/materialos/version"
 ln -sf /usr/lib/systemd/system/greetd.service         "$W/display-manager.service"
 rm -f "$W/getty@tty1.service.d/autologin.conf"   # releng autologins root on tty1; greetd owns vt1 now
 
