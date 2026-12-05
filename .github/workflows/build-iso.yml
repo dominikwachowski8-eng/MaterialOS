@@ -65,6 +65,7 @@ jobs:
           name: materialos-iso
           path: out/*.iso
           compression-level: 0
+          retention-days: 90
 
       - name: Publish the release (tag builds)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -72,7 +73,10 @@ jobs:
         with:
           name: MaterialOS ${{ env.MATERIALOS_VERSION }}
           generate_release_notes: true
+          # the ISO (~2.6 GB) is over GitHub's 2 GB release-file limit: it stays in the run's Artifacts
+          body: |
+            Download the ISO from this version's build run (Actions → Build MaterialOS ISO → Artifacts).
+            Installed PCs pick up this update automatically.
           files: |
-            out/*.iso
             out/materialos-update.tar.gz
             out/materialos-update.tar.gz.sha256
