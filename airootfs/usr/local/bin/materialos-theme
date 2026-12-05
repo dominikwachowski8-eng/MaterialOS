@@ -57,6 +57,6 @@ command -v papirus-folders >/dev/null && sudo -n papirus-folders -C "$(gsettings
 # 5. reload consumers (Quickshell watches Colors.qml itself; GTK4 apps pick up gtk.css on restart)
 hyprctl reload >/dev/null 2>&1 || true
 # blur preference survives reloads (Settings > Wallpaper & style > Blur)
-[ "$(cat "$STATE/blur" 2>/dev/null)" = off ] && hyprctl keyword decoration:blur:enabled false >/dev/null 2>&1
+[ "$(cat "$STATE/blur" 2>/dev/null)" = off ] && hyprctl eval "hl.config({ decoration = { blur = { enabled = false } } })" >/dev/null 2>&1
 pkill -USR1 foot 2>/dev/null || true
 notify-send -a "Wallpaper & style" -i preferences-desktop-wallpaper "Theme updated" "$(basename "$WALL") · $MODE" 2>/dev/null || true

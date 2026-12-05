@@ -1,0 +1,6 @@
+#!/bin/sh
+# Starts Hyprland with the environment materialos-drivers worked out at boot
+# (e.g. software rendering in a VM without 3D acceleration). greetd and the greeter launch this.
+for i in $(seq 50); do ls /dev/dri/card* >/dev/null 2>&1 && break; sleep 0.1; done
+[ -r /run/materialos/session.env ] && . /run/materialos/session.env
+exec Hyprland "$@"

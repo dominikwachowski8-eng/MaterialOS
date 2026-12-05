@@ -41,7 +41,7 @@ ShellRoot {
         function onLaunched() { Qt.quit() }
     }
 
-    Timer { id: launchTimer; interval: 750; onTriggered: Greetd.launch(["Hyprland"], [], true) }
+    Timer { id: launchTimer; interval: 750; onTriggered: Greetd.launch(["materialos-hyprland"], [], true) }
 
     Variants {
         model: Quickshell.screens

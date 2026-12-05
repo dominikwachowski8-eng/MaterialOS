@@ -1,0 +1,13 @@
+-- First-start setup session: only the welcome app, full screen over the wallpaper
+local M = dofile("/etc/xdg/hypr/materialos.lua")
+M.try("monitor", function() hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 }) end)
+M.gpu()
+hl.env("XCURSOR_SIZE", "24")
+M.try("misc", function() hl.config({ misc = { disable_hyprland_logo = true, disable_splash_rendering = true } }) end)
+M.curves()
+M.anim("windows", 5, "emphasizedDecel", "popin 90%")
+M.anim("fade", 4, "emphasizedDecel")
+M.try("welcome rule", function()
+    hl.window_rule({ match = { class = "^(org\\.materialos\\.Welcome)$" }, fullscreen = true })
+end)
+M.autostart({ "sh -c 'materialos-welcome --oem; materialos-hypr-exit'" })

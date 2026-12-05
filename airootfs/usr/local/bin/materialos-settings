@@ -106,7 +106,7 @@ def wallpaper_page(win):
     def set_blur(r, _):
         on = r.get_active()
         open(os.path.join(STATE, "blur"), "w").write("on" if on else "off")
-        bg(["hyprctl", "keyword", "decoration:blur:enabled", "true" if on else "false"])
+        bg(["hyprctl", "eval", "hl.config({ decoration = { blur = { enabled = %s } } })" % ("true" if on else "false")])
     blur.connect("notify::active", set_blur); g3.add(blur)
     look = Adw.ComboRow(title="Look", subtitle="Material, or iOS-style with squircle icons, a rounded dock and the Inter font",
                         model=Gtk.StringList.new(["Material", "iOS-style"]))
@@ -185,7 +185,7 @@ def display_page(win):
     p = page("Display")
     try: mons = json.loads(sh("hyprctl", "monitors", "-j") or "[]")
     except json.JSONDecodeError: mons = []
-    conf = os.path.expanduser("~/.config/hypr/monitors.conf")
+    conf = os.path.expanduser("~/.config/hypr/monitors.lua")
     scales = ["1", "1.25", "1.5", "1.75", "2"]
     for m in mons:
         g = Adw.PreferencesGroup(title=m["name"], description=f'{m.get("make","")} {m.get("model","")}'.strip())
@@ -196,10 +196,11 @@ def display_page(win):
         sc = Adw.ComboRow(title="Scale", model=Gtk.StringList.new([f"{float(s)*100:.0f}%" for s in scales]))
         sc.set_selected(next((i for i, s in enumerate(scales) if abs(float(s) - m["scale"]) < 0.01), 0))
         def apply(*_a, name=m["name"], res=res, sc=sc, modes=modes):
-            line = f"{name},{modes[res.get_selected()].replace('Hz','')},auto,{scales[sc.get_selected()]}"
-            sh("hyprctl", "keyword", "monitor", line)
-            lines = [l for l in (open(conf).read().splitlines() if os.path.exists(conf) else []) if not l.startswith(f"monitor = {name},")]
-            open(conf, "w").write("\n".join(lines + [f"monitor = {line}"]) + "\n")
+            line = (f'hl.monitor({{ output = "{name}", mode = "{modes[res.get_selected()].replace("Hz","")}", '
+                    f'position = "auto", scale = {scales[sc.get_selected()]} }})')
+            sh("hyprctl", "eval", line)
+            lines = [l for l in (open(conf).read().splitlines() if os.path.exists(conf) else []) if f'output = "{name}"' not in l]
+            open(conf, "w").write("\n".join(lines + [line]) + "\n")
         res.connect("notify::selected", apply); sc.connect("notify::selected", apply)
         g.add(res); g.add(sc); p.add(g)
 

@@ -18,7 +18,7 @@ Icon=system-software-install
 Type=Application
 Categories=System;
 D
-echo 'exec-once = materialos-installer' >> $H/.config/hypr/hyprland.conf
+echo 'hl.on("hyprland.start", function() hl.exec_cmd("materialos-installer") end)' > $H/.config/hypr/live.lua
 jq '.pinned = ["materialos-installer"] + .pinned' $H/.config/materialos/dock.json > /tmp/dock.json && mv /tmp/dock.json $H/.config/materialos/dock.json
 # live session goes straight to the installer, not the first-run setup
 mkdir -p $H/.local/state/materialos && touch $H/.local/state/materialos/setup-done

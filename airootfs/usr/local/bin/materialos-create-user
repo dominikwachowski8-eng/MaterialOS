@@ -36,11 +36,11 @@ cat > /etc/greetd/config.toml <<CFG
 vt = 1
 
 [initial_session]
-command = "Hyprland"
+command = "materialos-hyprland"
 user = "$U"
 
 [default_session]
-command = "Hyprland --config /etc/greetd/hyprland-greeter.conf"
+command = "materialos-hyprland --config /etc/greetd/hyprland-greeter.lua"
 user = "greeter"
 CFG
 systemd-run --unit=materialos-firststart-handoff --on-active=2 /bin/sh -c '

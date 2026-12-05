@@ -132,7 +132,7 @@ echo "$MOS_HOSTNAME" > "$T/etc/hostname"
 printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s.localdomain %s\n' "$MOS_HOSTNAME" "$MOS_HOSTNAME" > "$T/etc/hosts"
 # Hyprland keyboard layout follows the console keymap (first 2 letters is a good guess for xkb)
 XKB=${MOS_KEYMAP%%-*}; XKB=${XKB:0:2}
-sed -i "s/kb_layout = us/kb_layout = $XKB/" "$T/etc/skel/.config/hypr/hyprland.conf" "$T/etc/greetd/hyprland-greeter.conf"
+sed -i "s/kb_layout = \"us\"/kb_layout = \"$XKB\"/" "$T/etc/skel/.config/hypr/hyprland.lua" "$T/etc/greetd/hyprland-greeter.lua"
 
 arch-chroot "$T" /bin/bash -e <<CH
 hwclock --systohc || true

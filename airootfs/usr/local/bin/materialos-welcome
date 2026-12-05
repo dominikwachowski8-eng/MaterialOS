@@ -190,7 +190,7 @@ class Welcome(Adw.ApplicationWindow):
         blur = Adw.SwitchRow(title="Blur", subtitle="Frosted glass behind the bar, dock and panels", active=state("blur", "on") != "off")
         def set_blur(r, _):
             open(os.path.join(STATE, "blur"), "w").write("on" if r.get_active() else "off")
-            bg(["hyprctl", "keyword", "decoration:blur:enabled", "true" if r.get_active() else "false"])
+            bg(["hyprctl", "eval", "hl.config({ decoration = { blur = { enabled = %s } } })" % ("true" if r.get_active() else "false")])
         blur.connect("notify::active", set_blur)
         for r in (dark, auto, blur): prefs.add(r)
         box.append(prefs)

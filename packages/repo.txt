@@ -103,6 +103,7 @@ power-profiles-daemon
 spice-vdagent
 qemu-guest-agent
 virtualbox-guest-utils
+open-vm-tools
 gnome-online-accounts
 gvfs-goa
 gnome-calendar

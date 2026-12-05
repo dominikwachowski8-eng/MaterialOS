@@ -3,9 +3,9 @@ vt = 1
 
 # first start after install: sign straight in as the locked 'setup' user to make the real account
 [initial_session]
-command = "Hyprland --config /etc/greetd/hyprland-setup.conf"
+command = "materialos-hyprland --config /etc/greetd/hyprland-setup.lua"
 user = "setup"
 
 [default_session]
-command = "Hyprland --config /etc/greetd/hyprland-greeter.conf"
+command = "materialos-hyprland --config /etc/greetd/hyprland-greeter.lua"
 user = "greeter"

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Runs at every boot, before the login screen. Picks the right GPU driver and writes
-# /run/materialos/hypr-gpu.conf (sourced by Hyprland) + /run/materialos/drivers.json (shown in Settings > About).
+# /run/materialos/hypr-gpu.lua (loaded by every Hyprland config), /run/materialos/session.env (read by
+# materialos-hyprland before Hyprland starts) and /run/materialos/drivers.json (shown in Settings > About).
 set -u
 OUT=/run/materialos; mkdir -p "$OUT"
-HYPR=$OUT/hypr-gpu.conf; : > "$HYPR"
+HYPR=$OUT/hypr-gpu.lua; : > "$HYPR"
+SENV=$OUT/session.env; : > "$SENV"
+software=0
 GPUS=$(lspci -nnk | grep -EA3 'VGA|3D|Display')
 nvidia=0; amd=0; intel=0; vm=0
 grep -qi 'nvidia' <<<"$GPUS" && nvidia=1
@@ -17,20 +20,18 @@ if [ "$nvidia" = 1 ]; then
   if modprobe nvidia_drm modeset=1 fbdev=1 2>/dev/null; then
     gpu_driver="nvidia-open"
     cat > "$HYPR" <<'H'
-# NVIDIA (written by materialos-drivers)
-env = LIBVA_DRIVER_NAME,nvidia
-env = __GLX_VENDOR_LIBRARY_NAME,nvidia
-env = NVD_BACKEND,direct
-env = GBM_BACKEND,nvidia-drm
-cursor {
-    no_hardware_cursors = true
-}
+-- NVIDIA (written by materialos-drivers)
+hl.env("LIBVA_DRIVER_NAME", "nvidia")
+hl.env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+hl.env("NVD_BACKEND", "direct")
+hl.env("GBM_BACKEND", "nvidia-drm")
+hl.config({ cursor = { no_hardware_cursors = true } })
 H
     # hybrid laptops: render the desktop on the integrated GPU, apps can still use the NVIDIA card
     if [ "$intel" = 1 ] || [ "$amd" = 1 ]; then
       gpu_driver="hybrid (integrated + nvidia-open)"
       : > "$HYPR"
-      echo "env = __EGL_VENDOR_LIBRARY_FILENAMES,/usr/share/glvnd/egl_vendor.d/50_mesa.json" >> "$HYPR"
+      echo 'hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json")' >> "$HYPR"
     fi
     systemctl start nvidia-persistenced 2>/dev/null
   else
@@ -43,14 +44,31 @@ if [ "$vm" = 1 ]; then
   case "$(systemd-detect-virt)" in
     kvm|qemu) systemctl start spice-vdagentd qemu-guest-agent 2>/dev/null ;;
     oracle)   systemctl start vboxservice 2>/dev/null ;;
+    vmware)   systemctl start vmtoolsd 2>/dev/null ;;
   esac
-  printf 'cursor {\n    no_hardware_cursors = true\n}\n' >> "$HYPR"
+  echo 'hl.config({ cursor = { no_hardware_cursors = true } })' >> "$HYPR"
+fi
+
+# no GPU acceleration (VM without "3D graphics", or no driver yet): draw with the CPU (llvmpipe)
+for i in $(seq 50); do ls /dev/dri/card* >/dev/null 2>&1 && break; sleep 0.1; done
+if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+  software=1
+  gpu_driver="$gpu_driver (software rendering)"
+  cat > "$SENV" <<'E'
+export LIBGL_ALWAYS_SOFTWARE=1
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+export GSK_RENDERER=cairo
+export QT_QUICK_BACKEND=software
+export MATERIALOS_SOFTWARE_RENDERING=1
+E
+  echo 'hl.config({ decoration = { blur = { enabled = false } } })' >> "$HYPR"
 fi
 
 GPU_NAME=$(lspci -mm | grep -E 'VGA|3D|Display' | cut -d'"' -f6 | head -1 | tr -d '"\')
 cat > "$OUT/drivers.json" <<J
 {"gpu": "${GPU_NAME:-unknown}",
  "gpu_driver": "$gpu_driver", "virtual_machine": $([ $vm = 1 ] && echo true || echo false),
+ "software_rendering": $([ $software = 1 ] && echo true || echo false),
  "audio_firmware": "$( [ -d /usr/lib/firmware/intel/sof ] && echo sof || echo default )"}
 J
 exit 0
