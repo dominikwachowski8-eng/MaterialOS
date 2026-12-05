@@ -21,7 +21,7 @@ for pkg in $(grep -v '^\s*#' "$ROOT/packages/aur.txt"); do
     sudo -u "$BUILD_USER" gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$k"
   done
   sudo -u "$BUILD_USER" bash -c "cd '$AURBUILD/$pkg' && makepkg -s --noconfirm --needed"
-  cp "$AURBUILD/$pkg"/*.pkg.tar.zst "$REPO/"
+  find "$AURBUILD/$pkg" -maxdepth 1 -name "*.pkg.tar.zst" ! -name "*-debug-*" -exec cp {} "$REPO/" \;
 done
 repo-add -q "$REPO/materialos.db.tar.gz" "$REPO"/*.pkg.tar.zst
 cat >> "$PROFILE/pacman.conf" <<CONF

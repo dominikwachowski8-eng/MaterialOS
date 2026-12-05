@@ -76,7 +76,6 @@ vulkan-radeon
 vulkan-intel
 vulkan-nouveau
 intel-media-driver
-libva-mesa-driver
 nvidia-open
 nvidia-utils
 egl-wayland
@@ -87,7 +86,8 @@ linux-firmware
 sof-firmware
 alsa-firmware
 alsa-ucm-conf
-broadcom-wl
+broadcom-wl-dkms
+linux-headers
 iio-sensor-proxy
 # --- drivers: printers, scanners, firmware updates, power ---
 cups
@@ -105,7 +105,8 @@ qemu-guest-agent
 virtualbox-guest-utils
 gnome-online-accounts
 gvfs-goa
-gvfs-google
 gnome-calendar
 geary
 ollama
+darkman
+gnome-online-accounts-gtk

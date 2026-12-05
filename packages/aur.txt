@@ -1,6 +1,5 @@
+# AUR package *bases* (what https://aur.archlinux.org/<base>.git is called); built into a local repo by iso/build.sh
 matugen-bin
-darkman
-ttf-material-symbols-variable-git
+material-symbols-git
 ttf-roboto-flex
 papirus-folders
-gnome-online-accounts-gtk
