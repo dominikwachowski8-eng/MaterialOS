@@ -110,3 +110,6 @@ geary
 ollama
 darkman
 gnome-online-accounts-gtk
+# pick these where pacman would otherwise choose a provider for us
+gnome-keyring
+pipewire-jack

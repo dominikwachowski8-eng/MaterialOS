@@ -35,6 +35,8 @@ CONF
 grep -v '^\s*#' "$ROOT/packages/repo.txt" >> "$PROFILE/packages.x86_64"
 for f in "$REPO"/*.pkg.tar.zst; do pacman -Qp "$f" | cut -d' ' -f1; done >> "$PROFILE/packages.x86_64"
 sort -u -o "$PROFILE/packages.x86_64" "$PROFILE/packages.x86_64"
+# releng ships the console-only VirtualBox tools; the desktop needs the full ones (they conflict)
+sed -i '/^virtualbox-guest-utils-nox$/d' "$PROFILE/packages.x86_64"
 
 # 3. overlay, plymouth assets, branding
 cp -a "$ROOT/airootfs/." "$PROFILE/airootfs/"
