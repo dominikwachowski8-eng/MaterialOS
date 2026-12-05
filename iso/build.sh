@@ -14,7 +14,13 @@ cp -r /usr/share/archiso/configs/releng "$PROFILE"
 AURBUILD=$(sudo -u "$BUILD_USER" mktemp -d)
 for pkg in $(grep -v '^\s*#' "$ROOT/packages/aur.txt"); do
   echo ":: building $pkg"
-  sudo -u "$BUILD_USER" bash -c "cd '$AURBUILD' && git clone -q --depth 1 https://aur.archlinux.org/$pkg.git && cd $pkg && makepkg -s --noconfirm --needed"
+  sudo -u "$BUILD_USER" bash -c "cd '$AURBUILD' && git clone -q --depth 1 https://aur.archlinux.org/$pkg.git"
+  # trust the signing keys the package itself lists (validpgpkeys), so signed sources verify
+  for k in $(sed -n 's/^\s*validpgpkeys = //p' "$AURBUILD/$pkg/.SRCINFO"); do
+    sudo -u "$BUILD_USER" gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$k" ||
+    sudo -u "$BUILD_USER" gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$k"
+  done
+  sudo -u "$BUILD_USER" bash -c "cd '$AURBUILD/$pkg' && makepkg -s --noconfirm --needed"
   cp "$AURBUILD/$pkg"/*.pkg.tar.zst "$REPO/"
 done
 repo-add -q "$REPO/materialos.db.tar.gz" "$REPO"/*.pkg.tar.zst
