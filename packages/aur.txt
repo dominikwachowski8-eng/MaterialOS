@@ -1,0 +1,6 @@
+matugen-bin
+darkman
+ttf-material-symbols-variable-git
+ttf-roboto-flex
+papirus-folders
+gnome-online-accounts-gtk

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Lock with animation: shell chrome tucks away under the lock screen, then slides back in on unlock
+pidof hyprlock >/dev/null && exit 0
+quickshell -c materialos ipc call shell hide 2>/dev/null
+hyprlock "$@"
+quickshell -c materialos ipc call shell reveal 2>/dev/null

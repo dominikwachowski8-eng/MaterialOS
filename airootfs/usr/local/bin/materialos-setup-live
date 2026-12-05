@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# First boot of the live ISO: create user "material" (password "material"), make shared theme dir writable.
+systemd-tmpfiles --create /etc/tmpfiles.d/materialos.conf
+id material &>/dev/null && exit 0
+useradd -m -G wheel,video,audio,input,network -s /bin/bash material
+echo 'material:material' | chpasswd
+echo '%wheel ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/wheel
+echo material > /var/lib/materialos/last-user
+
+# live-only: installer in launcher + dock, opens on first login
+H=/home/material
+install -Dm644 /dev/stdin $H/.local/share/applications/materialos-installer.desktop <<'D'
+[Desktop Entry]
+Name=Install MaterialOS
+Comment=Install MaterialOS to this computer
+Exec=materialos-installer
+Icon=system-software-install
+Type=Application
+Categories=System;
+D
+echo 'exec-once = materialos-installer' >> $H/.config/hypr/hyprland.conf
+jq '.pinned = ["materialos-installer"] + .pinned' $H/.config/materialos/dock.json > /tmp/dock.json && mv /tmp/dock.json $H/.config/materialos/dock.json
+# live session goes straight to the installer, not the first-run setup
+mkdir -p $H/.local/state/materialos && touch $H/.local/state/materialos/setup-done
+chown -R material:material $H

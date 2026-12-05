@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs at every boot, before the login screen. Picks the right GPU driver and writes
+# /run/materialos/hypr-gpu.conf (sourced by Hyprland) + /run/materialos/drivers.json (shown in Settings > About).
+set -u
+OUT=/run/materialos; mkdir -p "$OUT"
+HYPR=$OUT/hypr-gpu.conf; : > "$HYPR"
+GPUS=$(lspci -nnk | grep -EA3 'VGA|3D|Display')
+nvidia=0; amd=0; intel=0; vm=0
+grep -qi 'nvidia' <<<"$GPUS" && nvidia=1
+grep -qiE 'amd|ati' <<<"$GPUS" && amd=1
+grep -qi 'intel' <<<"$GPUS" && intel=1
+systemd-detect-virt -q && vm=1
+gpu_driver="mesa"
+
+if [ "$nvidia" = 1 ]; then
+  # nvidia-open supports Turing (GTX 16xx / RTX 20xx) and newer. Older cards fall back to nouveau.
+  if modprobe nvidia_drm modeset=1 fbdev=1 2>/dev/null; then
+    gpu_driver="nvidia-open"
+    cat > "$HYPR" <<'H'
+# NVIDIA (written by materialos-drivers)
+env = LIBVA_DRIVER_NAME,nvidia
+env = __GLX_VENDOR_LIBRARY_NAME,nvidia
+env = NVD_BACKEND,direct
+env = GBM_BACKEND,nvidia-drm
+cursor {
+    no_hardware_cursors = true
+}
+H
+    # hybrid laptops: render the desktop on the integrated GPU, apps can still use the NVIDIA card
+    if [ "$intel" = 1 ] || [ "$amd" = 1 ]; then
+      gpu_driver="hybrid (integrated + nvidia-open)"
+      : > "$HYPR"
+      echo "env = __EGL_VENDOR_LIBRARY_FILENAMES,/usr/share/glvnd/egl_vendor.d/50_mesa.json" >> "$HYPR"
+    fi
+    systemctl start nvidia-persistenced 2>/dev/null
+  else
+    modprobe nouveau 2>/dev/null && gpu_driver="nouveau (card older than Turing)"
+  fi
+fi
+
+# virtual machines: guest tools + software cursor (VM cursors are often invisible otherwise)
+if [ "$vm" = 1 ]; then
+  case "$(systemd-detect-virt)" in
+    kvm|qemu) systemctl start spice-vdagentd qemu-guest-agent 2>/dev/null ;;
+    oracle)   systemctl start vboxservice 2>/dev/null ;;
+  esac
+  printf 'cursor {\n    no_hardware_cursors = true\n}\n' >> "$HYPR"
+fi
+
+GPU_NAME=$(lspci -mm | grep -E 'VGA|3D|Display' | cut -d'"' -f6 | head -1 | tr -d '"\')
+cat > "$OUT/drivers.json" <<J
+{"gpu": "${GPU_NAME:-unknown}",
+ "gpu_driver": "$gpu_driver", "virtual_machine": $([ $vm = 1 ] && echo true || echo false),
+ "audio_firmware": "$( [ -d /usr/lib/firmware/intel/sof ] && echo sof || echo default )"}
+J
+exit 0

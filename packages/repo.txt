@@ -1,0 +1,111 @@
+# --- compositor & shell ---
+hyprland
+hyprpaper
+hyprlock
+hypridle
+hyprsunset
+xdg-desktop-portal-hyprland
+xdg-desktop-portal-gtk
+quickshell
+qt6-wayland
+qt5-wayland
+qt6-declarative
+qt6-svg
+qt6-5compat
+qt6ct
+qt5ct
+greetd
+# --- system services ---
+pipewire
+pipewire-pulse
+wireplumber
+libpulse
+networkmanager
+network-manager-applet
+bluez
+bluez-utils
+blueman
+geoclue
+polkit-gnome
+plymouth
+brightnessctl
+playerctl
+pciutils
+libnotify
+# --- apps ---
+foot
+kitty
+nautilus
+chromium
+gnome-text-editor
+loupe
+python-gobject
+gtk4
+libadwaita
+# --- theming & fonts ---
+adw-gtk-theme
+papirus-icon-theme
+ttf-roboto
+ttf-roboto-mono
+noto-fonts
+noto-fonts-emoji
+inter-font
+# --- utils ---
+wl-clipboard
+grim
+slurp
+jq
+# --- installer ---
+squashfs-tools
+arch-install-scripts
+gptfdisk
+btrfs-progs
+dosfstools
+cryptsetup
+grub
+curl
+# --- app store ---
+gnome-software
+flatpak
+packagekit
+archlinux-appstream-data
+xdg-desktop-portal-gnome
+# --- drivers: graphics ---
+mesa
+vulkan-radeon
+vulkan-intel
+vulkan-nouveau
+intel-media-driver
+libva-mesa-driver
+nvidia-open
+nvidia-utils
+egl-wayland
+libva-nvidia-driver
+vulkan-icd-loader
+# --- drivers: firmware, audio, wifi, input ---
+linux-firmware
+sof-firmware
+alsa-firmware
+alsa-ucm-conf
+broadcom-wl
+iio-sensor-proxy
+# --- drivers: printers, scanners, firmware updates, power ---
+cups
+cups-pdf
+gutenprint
+foomatic-db-engine
+system-config-printer
+sane-airscan
+ipp-usb
+fwupd
+power-profiles-daemon
+# --- virtual machines ---
+spice-vdagent
+qemu-guest-agent
+virtualbox-guest-utils
+gnome-online-accounts
+gvfs-goa
+gvfs-google
+gnome-calendar
+geary
+ollama

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# One-line "at a glance" for the lock screen: weather (wttr.in, cached 30 min) + battery
+C="${XDG_CACHE_HOME:-$HOME/.cache}/materialos-weather"
+if [ ! -f "$C" ] || [ $(( $(date +%s) - $(stat -c %Y "$C") )) -gt 1800 ]; then
+  curl -fsm 4 'https://wttr.in/?format=%c%t' 2>/dev/null | tr -s ' ' > "$C.tmp" && mv "$C.tmp" "$C"
+fi
+W=$(cat "$C" 2>/dev/null); B=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -1)
+echo "${W:-}${W:+  ·  }$(date +'%A')${B:+  ·  ${B}% battery}"

@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""MaterialOS installer — GTK4/libadwaita wizard around materialos-install-backend."""
+import gi, json, os, re, subprocess, threading
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+UEFI = os.path.isdir("/sys/firmware/efi/efivars")
+sh = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout
+
+def disks():
+    live = sh("sh", "-c", "lsblk -no PKNAME $(findmnt -no SOURCE /run/archiso/bootmnt) 2>/dev/null").strip()
+    data = json.loads(sh("lsblk", "-J", "-d", "-b", "-o", "NAME,SIZE,MODEL,TYPE,TRAN,RM,HOTPLUG") or '{"blockdevices":[]}')
+    out = []
+    for d in data["blockdevices"]:
+        if d["type"] != "disk" or d["name"] == live or d["name"].startswith(("loop", "zram", "sr")): continue
+        d["external"] = d.get("tran") in ("usb", "ieee1394") or str(d.get("rm")) in ("1", "True", "true") or str(d.get("hotplug")) in ("1", "True", "true")
+        d["big_enough"] = int(d["size"]) > 16 * 2**30
+        out.append(d)
+    return out
+
+def human(b): b = int(b); return f"{b / 2**40:.1f} TB" if b > 2**40 else f"{b / 2**30:.0f} GB"
+
+CSS = b"""
+.choice { border-radius: 28px; padding: 22px; transition: border-radius 450ms cubic-bezier(.05,.7,.1,1); }
+.choice:hover { border-radius: 20px; }
+.choice-icon { border-radius: 999px; min-width: 64px; min-height: 64px; background: alpha(@accent_bg_color, .18); color: @accent_color; }
+.tag { border-radius: 999px; padding: 2px 10px; background: alpha(@accent_bg_color, .18); color: @accent_color; font-size: 11px; font-weight: 600; }
+.pill { border-radius: 999px; padding: 10px 24px; }
+"""
+
+class Installer(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Install MaterialOS", default_width=820, default_height=660)
+        css = Gtk.CssProvider(); css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.nav = Adw.NavigationView(); self.set_content(self.nav)
+        self.disk = None; self.portable = False; self.external_only = False
+        self.nav.add(self.welcome())
+
+    # ---- helpers
+    def page(self, title, content, next_label=None, on_next=None, sensitive=True):
+        tv = Adw.ToolbarView(); tv.add_top_bar(Adw.HeaderBar())
+        clamp = Adw.Clamp(maximum_size=600, child=content, margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        tv.set_content(Gtk.ScrolledWindow(child=clamp, vexpand=True))
+        btn = None
+        if next_label:
+            bar = Gtk.Box(halign=Gtk.Align.END, margin_top=12, margin_bottom=18, margin_end=18)
+            btn = Gtk.Button(label=next_label, css_classes=["suggested-action", "pill"], sensitive=sensitive)
+            btn.connect("clicked", lambda *_: on_next()); bar.append(btn); tv.add_bottom_bar(bar)
+        p = Adw.NavigationPage(title=title, child=tv); p.next_btn = btn
+        return p
+
+    # ---- 1. what do you want to do? (first thing shown when booting from the installer USB)
+    def welcome(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
+        box.append(Gtk.Image(icon_name="system-software-install-symbolic", pixel_size=56, css_classes=["accent"]))
+        box.append(Gtk.Label(label="Welcome to MaterialOS", css_classes=["title-1"]))
+        box.append(Gtk.Label(label="You’re running from the installer drive. Nothing on this computer has changed yet.",
+                             wrap=True, justify=Gtk.Justification.CENTER, css_classes=["dim-label"], margin_bottom=10))
+        choices = [
+            ("media-playback-start-symbolic", "Try MaterialOS", "Use it straight from this USB drive. Nothing is installed, and changes are gone when you restart.", self.try_it),
+            ("drive-harddisk-symbolic", "Install MaterialOS", "Replace what’s on one of this computer’s disks with MaterialOS.", lambda: self.start(False)),
+            ("drive-removable-media-symbolic", "Install to an external drive", "Put a full, permanent MaterialOS on a USB stick or SSD to test it. It boots on any PC and leaves this computer’s disks alone.", lambda: self.start(True)),
+        ]
+        for icon, title, sub, act in choices:
+            b = Gtk.Button(css_classes=["card", "choice"])
+            row = Gtk.Box(spacing=18)
+            row.append(Gtk.Image(icon_name=icon, pixel_size=30, css_classes=["choice-icon"], valign=Gtk.Align.CENTER))
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            col.append(Gtk.Label(label=title, xalign=0, css_classes=["title-3"]))
+            col.append(Gtk.Label(label=sub, xalign=0, wrap=True, css_classes=["dim-label"]))
+            row.append(col); row.append(Gtk.Image(icon_name="go-next-symbolic", valign=Gtk.Align.CENTER))
+            b.set_child(row); b.connect("clicked", lambda *_, a=act: a())
+            box.append(b)
+        return self.page("Welcome", box)
+
+    def try_it(self):
+        # keep the live session; the installer stays in the app drawer and the dock
+        subprocess.Popen(["notify-send", "-a", "MaterialOS", "-i", "system-software-install",
+                          "Trying MaterialOS", "Open “Install MaterialOS” from the dock whenever you’re ready."])
+        self.close()
+
+    def start(self, external):
+        self.external_only = external; self.portable = external
+        self.nav.push(self.disk_page())
+
+    # ---- 2. disk (updates live when a drive is plugged in or removed)
+    def disk_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        title = "Choose an external drive" if self.external_only else "Choose a disk"
+        desc = ("Plug in a USB stick or SSD of at least 16 GB. It appears here as soon as you connect it."
+                if self.external_only else "Everything on the selected disk will be erased.")
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        hdr.append(Gtk.Label(label=title, xalign=0, css_classes=["title-2"]))
+        hdr.append(Gtk.Label(label=desc, xalign=0, wrap=True, css_classes=["dim-label"]))
+        box.append(hdr)
+        self.disk_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        box.append(self.disk_list)
+        self.waiting = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER, margin_top=6)
+        self.waiting.append(Gtk.Spinner(spinning=True)); self.waiting.append(Gtk.Label(label="Waiting for a drive…", css_classes=["dim-label"]))
+        box.append(self.waiting)
+
+        g2 = Adw.PreferencesGroup(title="Options")
+        self.portable_row = Adw.SwitchRow(title="Portable install", active=self.portable,
+                                          subtitle="Boots on any PC: generic drivers, and the computer’s boot settings are left untouched")
+        self.portable_row.connect("notify::active", lambda r, _: setattr(self, "portable", r.get_active()))
+        self.encrypt = Adw.SwitchRow(title="Encrypt the disk", subtitle="Ask for a passphrase at boot" if UEFI else "Needs UEFI boot", sensitive=UEFI)
+        g2.add(self.portable_row); g2.add(self.encrypt); box.append(g2)
+        p = self.page("Disk", box, "Next", lambda: self.nav.push(self.region_page()), sensitive=False)
+        self.disk_next = p.next_btn
+        self._sig = None; self.refresh_disks()
+        GLib.timeout_add_seconds(2, self.refresh_disks)   # hot-plug: re-scan while this page exists
+        return p
+
+    def refresh_disks(self):
+        if not self.disk_list.get_root(): return False     # page closed: stop polling
+        ds = [d for d in disks() if d["external"] or not self.external_only]
+        sig = tuple((d["name"], d["size"]) for d in ds)
+        if sig == self._sig: return True
+        self._sig = sig
+        while (r := self.disk_list.get_first_child()): self.disk_list.remove(r)
+        first = None; still_there = False
+        for d in ds:
+            row = Adw.ActionRow(title=GLib.markup_escape_text((d.get("model") or d["name"]).strip()),
+                                subtitle=f'/dev/{d["name"]} · {human(d["size"])}' + ("" if d["big_enough"] else " · too small (16 GB minimum)"),
+                                activatable=d["big_enough"], sensitive=d["big_enough"])
+            radio = Gtk.CheckButton(group=first); first = first or radio
+            radio.connect("toggled", lambda r, n=d["name"], e=d["external"]: r.get_active() and self.pick_disk(n, e))
+            row.add_prefix(radio); row.set_activatable_widget(radio)
+            row.add_prefix(Gtk.Image(icon_name="drive-removable-media-symbolic" if d["external"] else "drive-harddisk-symbolic", pixel_size=32))
+            if d["external"]: row.add_suffix(Gtk.Label(label="EXTERNAL", css_classes=["tag"], valign=Gtk.Align.CENTER))
+            if self.disk == "/dev/" + d["name"]: radio.set_active(True); still_there = True
+            self.disk_list.append(row)
+        if not still_there:
+            self.disk = None; self.disk_next.set_sensitive(False)
+        self.waiting.set_visible(not ds)
+        self.disk_list.set_visible(bool(ds))
+        return True
+
+    def pick_disk(self, name, external):
+        self.disk = "/dev/" + name; self.disk_next.set_sensitive(True)
+        if external and not self.portable: self.portable_row.set_active(True)   # sensible default for USB targets
+
+    # ---- 3. region
+    def region_page(self):
+        g = Adw.PreferencesGroup(title="Region & language")
+        self.tzs = sh("timedatectl", "list-timezones").split() or ["UTC"]
+        self.tz = Adw.ComboRow(title="Time zone", model=Gtk.StringList.new(self.tzs), enable_search=True)
+        guess = sh("timedatectl", "show", "-p", "Timezone", "--value").strip()
+        if guess in self.tzs: self.tz.set_selected(self.tzs.index(guess))
+        self.locales = sorted({l.split()[0] for l in open("/usr/share/i18n/SUPPORTED") if "UTF-8" in l and "@" not in l}) \
+            if os.path.exists("/usr/share/i18n/SUPPORTED") else ["en_US.UTF-8"]
+        self.loc = Adw.ComboRow(title="Language", model=Gtk.StringList.new(self.locales), enable_search=True)
+        self.loc.set_selected(self.locales.index("en_US.UTF-8") if "en_US.UTF-8" in self.locales else 0)
+        self.keymaps = sh("localectl", "list-keymaps").split() or ["us"]
+        self.km = Adw.ComboRow(title="Keyboard", model=Gtk.StringList.new(self.keymaps), enable_search=True)
+        self.km.set_selected(self.keymaps.index("us") if "us" in self.keymaps else 0)
+        self.km.connect("notify::selected", lambda r, _: subprocess.Popen(["sudo", "-n", "loadkeys", self.keymaps[r.get_selected()]]))
+        for r in (self.tz, self.loc, self.km): g.add(r)
+        return self.page("Region", g, "Next", lambda: self.nav.push(self.account_page()))
+
+    # ---- 4. account
+    def account_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        g0 = Adw.PreferencesGroup(title="Account")
+        self.oem = Adw.SwitchRow(title="Set up my account when MaterialOS first starts", active=True,
+                                 subtitle="Like a new phone: create your account, sign in to Google or email and pick a style on first start. Good if you’re installing for someone else.")
+        g0.add(self.oem); box.append(g0)
+        g = Adw.PreferencesGroup(title="Your account")
+        self.full = Adw.EntryRow(title="Full name")
+        self.user = Adw.EntryRow(title="Username")
+        self.host = Adw.EntryRow(title="Device name", text="materialos")
+        self.pw1 = Adw.PasswordEntryRow(title="Password")
+        self.pw2 = Adw.PasswordEntryRow(title="Confirm password")
+        for r in (self.full, self.user, self.pw1, self.pw2): g.add(r)
+        box.append(g)
+        gh = Adw.PreferencesGroup(); gh.add(self.host); box.append(gh)
+        g.set_visible(not self.oem.get_active())
+        self.oem.connect("notify::active", lambda r, _: g.set_visible(not r.get_active()))
+        self.luks = Adw.PasswordEntryRow(title="Disk passphrase")
+        if self.encrypt.get_active():
+            g2 = Adw.PreferencesGroup(title="Disk encryption", description="You'll type this every time the computer starts. It can't be recovered.")
+            g2.add(self.luks); box.append(g2)
+        self.err = Gtk.Label(css_classes=["error"], wrap=True, xalign=0); box.append(self.err)
+        def autouser(*_):
+            if not getattr(self, "_user_edited", False):
+                self.user.set_text(re.sub(r"[^a-z0-9_-]", "", (self.full.get_text().split() or [""])[0].lower()))
+        self.full.connect("changed", autouser)
+        self.user.connect("changed", lambda e: setattr(self, "_user_edited", e.has_focus()))
+        return self.page("Account", box, "Next", self.validate)
+
+    def validate(self):
+        u, h, p = self.user.get_text(), self.host.get_text(), self.pw1.get_text()
+        msg = None
+        oem = self.oem.get_active()
+        if oem: u, p = "setup", "x"
+        if not oem and (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", u) or u in ("root", "material", "setup")): msg = "Username: lowercase letters, digits, - and _ (not root)."
+        elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,62}", h): msg = "Device name: letters, digits and dashes only."
+        elif not p: msg = "Choose a password."
+        elif not oem and p != self.pw2.get_text(): msg = "Passwords don't match."
+        elif self.encrypt.get_active() and len(self.luks.get_text()) < 8: msg = "Disk passphrase must be at least 8 characters."
+        self.err.set_text(msg or "")
+        if not msg: self.nav.push(self.summary_page())
+
+    # ---- 5. summary
+    def summary_page(self):
+        g = Adw.PreferencesGroup(title="Ready to install", description="Check everything. The disk will be erased when you click Install.")
+        for t, v in [("Disk", f"{self.disk} (will be erased)"), ("Type", "Portable — boots on any PC" if self.portable else "This computer"),
+                     ("Encryption", "On" if self.encrypt.get_active() else "Off"),
+                     ("Time zone", self.tzs[self.tz.get_selected()]), ("Language", self.locales[self.loc.get_selected()]),
+                     ("Keyboard", self.keymaps[self.km.get_selected()]), ("Account", "Created on first start" if self.oem.get_active() else f"{self.full.get_text()} ({self.user.get_text()})"),
+                     ("Device name", self.host.get_text()), ("Boot", "UEFI · systemd-boot" if UEFI else "BIOS · GRUB")]:
+            r = Adw.ActionRow(title=t, subtitle=GLib.markup_escape_text(v)); r.add_css_class("property"); g.add(r)
+        p = self.page("Summary", g, "Install", self.confirm)
+        p.next_btn.remove_css_class("suggested-action"); p.next_btn.add_css_class("destructive-action")
+        return p
+
+    def confirm(self):
+        d = Adw.AlertDialog(heading="Erase disk?", body=f"All data on {self.disk} will be permanently deleted.")
+        d.add_response("cancel", "Cancel"); d.add_response("go", "Erase and install")
+        d.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.connect("response", lambda _d, r: r == "go" and self.install()); d.present(self)
+
+    # ---- 6. progress
+    def install(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, valign=Gtk.Align.CENTER)
+        self.status = Gtk.Label(label="Starting…", css_classes=["title-2"])
+        self.bar = Gtk.ProgressBar(show_text=True)
+        self.log = Gtk.TextView(editable=False, monospace=True, cursor_visible=False, wrap_mode=Gtk.WrapMode.CHAR)
+        exp = Gtk.Expander(label="Details", child=Gtk.ScrolledWindow(child=self.log, min_content_height=200))
+        for w in (self.status, self.bar, exp): box.append(w)
+        p = self.page("Installing", box); p.set_can_pop(False); self.nav.push(p)
+        env = dict(os.environ, MOS_DISK=self.disk, MOS_HOSTNAME=self.host.get_text(), MOS_USER=self.user.get_text(),
+                   MOS_FULLNAME=self.full.get_text(), MOS_TIMEZONE=self.tzs[self.tz.get_selected()],
+                   MOS_LOCALE=self.locales[self.loc.get_selected()], MOS_KEYMAP=self.keymaps[self.km.get_selected()],
+                   MOS_ENCRYPT="1" if self.encrypt.get_active() else "0", MOS_PORTABLE="1" if self.portable else "0", MOS_OEM="1" if self.oem.get_active() else "0")
+        user_pw = "" if self.oem.get_active() else self.pw1.get_text()
+        secrets = f"{user_pw}\n{self.luks.get_text()}\n"
+        threading.Thread(target=self.run, args=(env, secrets), daemon=True).start()
+
+    def run(self, env, secrets):
+        keep = [f"MOS_{k}" for k in ("DISK", "HOSTNAME", "USER", "FULLNAME", "TIMEZONE", "LOCALE", "KEYMAP", "ENCRYPT", "PORTABLE", "OEM")]
+        proc = subprocess.Popen(["sudo", "-n", f"--preserve-env={','.join(keep)}", "materialos-install-backend"], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        proc.stdin.write(secrets); proc.stdin.close()
+        for line in proc.stdout:
+            GLib.idle_add(self.on_line, line.rstrip())
+        GLib.idle_add(self.done, proc.wait())
+
+    def on_line(self, line):
+        m = re.match(r"PROGRESS (\d+) (.*)", line)
+        if m: self.bar.set_fraction(int(m[1]) / 100); self.status.set_label(m[2])
+        else:
+            b = self.log.get_buffer(); b.insert(b.get_end_iter(), line + "\n")
+
+    def done(self, code):
+        if code == 0:
+            st = Adw.StatusPage(icon_name="emblem-ok-symbolic", title="All done",
+                                description=("MaterialOS is on your external drive. To use it, restart and pick the drive in your PC’s boot menu (often F12, F11 or Esc)." if self.portable else "MaterialOS is installed. Remove the USB drive and restart."))
+            p = self.page("Done", st, "Restart now", lambda: subprocess.Popen(["systemctl", "reboot"]))
+        else:
+            b = self.log.get_buffer()
+            st = Adw.StatusPage(icon_name="dialog-error-symbolic", title="Installation failed",
+                                description="Nothing was changed outside the selected disk.\n\n" +
+                                GLib.markup_escape_text("\n".join(b.get_text(b.get_start_iter(), b.get_end_iter(), False).splitlines()[-6:])))
+            p = self.page("Failed", st, "Close", self.close)
+        p.set_can_pop(False); self.nav.push(p)
+
+class App(Adw.Application):
+    def __init__(self): super().__init__(application_id="org.materialos.Installer")
+    def do_activate(self): (self.props.active_window or Installer(self)).present()
+
+if __name__ == "__main__":
+    import sys; App().run(sys.argv)

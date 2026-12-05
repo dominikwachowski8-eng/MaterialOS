@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# materialos-theme [wallpaper] [light|dark]
+# Sets the wallpaper, regenerates the Material You palette from it and reloads every themed component.
+# Empty args keep the previous value. Color style comes from ~/.local/state/materialos/scheme.
+set -uo pipefail
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/materialos"; mkdir -p "$STATE"
+SHARED=/var/lib/materialos
+WALL="${1:-}"; [ -n "$WALL" ] || WALL="$(cat "$STATE/wallpaper" 2>/dev/null)"
+[ -f "$WALL" ] || WALL="$(ls /usr/share/backgrounds/materialos/*.{jpg,png} 2>/dev/null | head -1)"
+MODE="${2:-}";   [ -n "$MODE" ] || MODE="$(cat "$STATE/mode" 2>/dev/null || echo dark)"
+SCHEME="$(cat "$STATE/scheme" 2>/dev/null || echo scheme-tonal-spot)"
+WALL="$(realpath "$WALL")"
+echo "$WALL" > "$STATE/wallpaper"; echo "$MODE" > "$STATE/mode"
+
+# 1. wallpaper (hyprpaper IPC, persisted for next login)
+printf 'preload = %s\nwallpaper = ,%s\nsplash = false\nipc = on\n' "$WALL" "$WALL" > "$HOME/.config/hypr/hyprpaper.conf"
+if pgrep -x hyprpaper >/dev/null; then
+  hyprctl hyprpaper preload "$WALL" >/dev/null
+  hyprctl hyprpaper wallpaper ",$WALL" >/dev/null
+  hyprctl hyprpaper unload unused >/dev/null
+fi
+
+# 2. palette -> every template in ~/.config/matugen/config.toml
+mkdir -p ~/.config/qt6ct/colors ~/.config/qt5ct/colors ~/.config/kitty
+matugen image "$WALL" --mode "$MODE" --type "$SCHEME" || { echo "matugen failed" >&2; exit 1; }
+
+# 3. share wallpaper + user with the login screen
+if [ -w "$SHARED" ]; then
+  cp -f "$WALL" "$SHARED/wallpaper.jpg" 2>/dev/null
+  echo "$USER" > "$SHARED/last-user"
+fi
+
+# 4. GTK / libadwaita / portals
+if [ "$MODE" = dark ]; then
+  gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+  gsettings set org.gnome.desktop.interface gtk-theme adw-gtk3-dark
+  gsettings set org.gnome.desktop.interface icon-theme Papirus-Dark
+else
+  gsettings set org.gnome.desktop.interface color-scheme prefer-light
+  gsettings set org.gnome.desktop.interface gtk-theme adw-gtk3
+  gsettings set org.gnome.desktop.interface icon-theme Papirus
+fi
+gsettings set org.gnome.desktop.interface font-name 'Roboto Flex 11'
+gsettings set org.gnome.desktop.interface monospace-font-name 'Roboto Mono 11'
+gsettings set org.gnome.desktop.interface accent-color "$(python3 - "$STATE" <<'PY' 2>/dev/null || echo purple
+import colorsys, re, sys, os
+txt = open(os.path.expanduser("~/.config/hypr/colors.conf")).read()
+h = re.search(r"\$primary = rgb\((\w{6})\)", txt).group(1)
+hue = colorsys.rgb_to_hsv(*(int(h[i:i+2], 16)/255 for i in (0, 2, 4)))[0] * 360
+names = [(15,"red"),(45,"orange"),(70,"yellow"),(165,"green"),(195,"teal"),(255,"blue"),(290,"purple"),(340,"pink"),(361,"red")]
+print(next(n for lim, n in names if hue < lim))
+PY
+)" 2>/dev/null || true
+# papirus folder color to match (if papirus-folders is installed)
+command -v papirus-folders >/dev/null && sudo -n papirus-folders -C "$(gsettings get org.gnome.desktop.interface accent-color | tr -d "'")" >/dev/null 2>&1 || true
+
+# 5. reload consumers (Quickshell watches Colors.qml itself; GTK4 apps pick up gtk.css on restart)
+hyprctl reload >/dev/null 2>&1 || true
+# blur preference survives reloads (Settings > Wallpaper & style > Blur)
+[ "$(cat "$STATE/blur" 2>/dev/null)" = off ] && hyprctl keyword decoration:blur:enabled false >/dev/null 2>&1
+pkill -USR1 foot 2>/dev/null || true
+notify-send -a "Wallpaper & style" -i preferences-desktop-wallpaper "Theme updated" "$(basename "$WALL") · $MODE" 2>/dev/null || true

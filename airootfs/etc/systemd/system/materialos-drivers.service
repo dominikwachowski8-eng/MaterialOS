@@ -1,0 +1,12 @@
+[Unit]
+Description=Detect hardware and choose drivers
+After=systemd-udev-settle.service systemd-modules-load.service
+Before=display-manager.service greetd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/materialos-drivers
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

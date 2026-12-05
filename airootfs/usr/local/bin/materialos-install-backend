@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# MaterialOS installer backend. Copies the live system (squashfs) to disk — works offline.
+#
+# Config via environment:
+#   MOS_DISK=/dev/nvme0n1  MOS_HOSTNAME=pixel  MOS_USER=alex  MOS_FULLNAME="Alex"
+#   MOS_TIMEZONE=Europe/Warsaw  MOS_KEYMAP=us  MOS_LOCALE=en_US.UTF-8  MOS_ENCRYPT=0|1
+#   MOS_PORTABLE=0|1  (external drive: generic initramfs, removable boot path, host NVRAM untouched)
+# Secrets via stdin (never argv): line 1 = user password, line 2 = disk passphrase (if MOS_ENCRYPT=1)
+# Output: normal log lines, plus "PROGRESS <0-100> <message>" lines for the GUI.
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
+: "${MOS_DISK:?}" "${MOS_HOSTNAME:?}" "${MOS_USER:?}" "${MOS_TIMEZONE:=UTC}" "${MOS_KEYMAP:=us}" "${MOS_LOCALE:=en_US.UTF-8}" "${MOS_ENCRYPT:=0}" "${MOS_FULLNAME:=}" "${MOS_PORTABLE:=0}" "${MOS_OEM:=0}"
+IFS= read -r USER_PW || true
+IFS= read -r LUKS_PW || true
+[ "$MOS_OEM" = 1 ] && MOS_USER=setup
+[ "$MOS_OEM" = 1 ] || [ -n "$USER_PW" ] || { echo "no user password on stdin" >&2; exit 1; }
+[ "$MOS_ENCRYPT" = 1 ] && [ -z "$LUKS_PW" ] && { echo "no disk passphrase on stdin" >&2; exit 1; }
+
+T=/mnt/materialos
+progress() { echo "PROGRESS $1 $2"; }
+cleanup() { set +e; sync; umount -R "$T" 2>/dev/null; [ -e /dev/mapper/cryptroot ] && cryptsetup close cryptroot; }
+trap cleanup EXIT
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+UEFI=0; [ -d /sys/firmware/efi/efivars ] && UEFI=1
+[ "$MOS_ENCRYPT" = 1 ] && [ "$UEFI" = 0 ] && fail "disk encryption needs UEFI boot"
+[ -b "$MOS_DISK" ] || fail "$MOS_DISK is not a block device"
+LIVE_DEV=$(lsblk -no PKNAME "$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null)" 2>/dev/null || true)
+[ -n "$LIVE_DEV" ] && [ "/dev/$LIVE_DEV" = "$MOS_DISK" ] && fail "refusing to install onto the live USB itself"
+
+SFS=""
+for s in /run/archiso/copytoram/airootfs.sfs /run/archiso/bootmnt/arch/x86_64/airootfs.sfs; do [ -f "$s" ] && SFS=$s && break; done
+[ -n "$SFS" ] || fail "live squashfs not found (not booted from the MaterialOS ISO?)"
+BOOTSRC=/run/archiso/bootmnt/arch/boot/x86_64
+[ -f "$BOOTSRC/vmlinuz-linux" ] || BOOTSRC=/run/archiso/copytoram
+part() { case "$MOS_DISK" in *nvme*|*mmcblk*|*loop*) echo "${MOS_DISK}p$1";; *) echo "${MOS_DISK}$1";; esac; }
+
+# ---------------------------------------------------------------- 1. partition
+progress 2 "Preparing disk"
+umount -R "$T" 2>/dev/null || true
+swapoff -a || true
+for p in $(lsblk -lnpo NAME "$MOS_DISK" | tail -n +2); do umount -l "$p" 2>/dev/null || true; udisksctl unmount -b "$p" >/dev/null 2>&1 || true; done
+wipefs -af "$MOS_DISK"
+sgdisk --zap-all "$MOS_DISK" >/dev/null
+if [ "$UEFI" = 1 ]; then
+  sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:0 -t2:8304 -c2:MaterialOS "$MOS_DISK"
+else
+  sgdisk -n1:0:+1M -t1:ef02 -c1:BIOSBOOT -n2:0:0 -t2:8304 -c2:MaterialOS "$MOS_DISK"
+fi
+partprobe "$MOS_DISK"; udevadm settle
+P1=$(part 1); P2=$(part 2)
+
+ROOTDEV=$P2
+if [ "$MOS_ENCRYPT" = 1 ]; then
+  progress 6 "Encrypting disk"
+  printf '%s' "$LUKS_PW" | cryptsetup luksFormat --batch-mode --type luks2 --label MaterialOS-crypt "$P2" --key-file=-
+  printf '%s' "$LUKS_PW" | cryptsetup open "$P2" cryptroot --key-file=-
+  ROOTDEV=/dev/mapper/cryptroot
+fi
+
+# ---------------------------------------------------------------- 2. filesystems (btrfs + subvolumes)
+progress 10 "Creating file systems"
+mkfs.btrfs -f -L MaterialOS "$ROOTDEV" >/dev/null
+mkdir -p "$T"; mount "$ROOTDEV" "$T"
+for sv in @ @home @log @cache @snapshots; do btrfs subvolume create "$T/$sv" >/dev/null; done
+umount "$T"
+OPTS=noatime,compress=zstd:1,space_cache=v2
+mount -o "$OPTS,subvol=@" "$ROOTDEV" "$T"
+mkdir -p "$T"/{home,var/log,var/cache,.snapshots,boot}
+mount -o "$OPTS,subvol=@home" "$ROOTDEV" "$T/home"
+mount -o "$OPTS,subvol=@log" "$ROOTDEV" "$T/var/log"
+mount -o "$OPTS,subvol=@cache" "$ROOTDEV" "$T/var/cache"
+mount -o "$OPTS,subvol=@snapshots" "$ROOTDEV" "$T/.snapshots"
+if [ "$UEFI" = 1 ]; then
+  mkfs.fat -F32 -n EFI "$P1" >/dev/null
+  mount -o umask=0077 "$P1" "$T/boot"
+fi
+
+# ---------------------------------------------------------------- 3. copy system
+progress 12 "Copying MaterialOS"
+unsquashfs -f -d "$T" -percentage "$SFS" 2>/dev/null | while read -r pct; do
+  [[ "$pct" =~ ^[0-9]+$ ]] && progress $((12 + pct * 60 / 100)) "Copying MaterialOS"
+done
+[ -x "$T/usr/bin/bash" ] || fail "copy failed"
+cp "$BOOTSRC/vmlinuz-linux" "$T/boot/"
+for uc in intel-ucode.img amd-ucode.img; do
+  for d in /run/archiso/bootmnt/arch/boot "$BOOTSRC"; do [ -f "$d/$uc" ] && cp "$d/$uc" "$T/boot/" && break; done
+done
+
+# ---------------------------------------------------------------- 4. strip live-only bits
+progress 74 "Removing live-session files"
+rm -f "$T/etc/mkinitcpio.conf.d/archiso.conf" "$T/etc/sudoers.d/wheel" "$T/etc/motd" \
+      "$T/root/.automated_script.sh" "$T/root/.zlogin" \
+      "$T/usr/local/bin/materialos-setup-live" "$T/usr/local/bin/materialos-install"* "$T/usr/local/bin/materialos-installer"
+rm -rf "$T/etc/systemd/system/getty@tty1.service.d" "$T/etc/systemd/system/etc-pacman.d-gnupg.mount"
+find "$T/etc/systemd" \( -name 'materialos-setup-live*' -o -name 'pacman-init*' -o -name 'choose-mirror*' \
+     -o -name 'livecd-*' -o -name 'etc-pacman.d-gnupg.mount' -o -name 'reflector*' \) -exec rm -rf {} + 2>/dev/null || true
+sed -i '/^\[materialos\]/,/^$/d' "$T/etc/pacman.conf"
+cat > "$T/etc/mkinitcpio.d/linux.preset" <<'P'
+ALL_kver="/boot/vmlinuz-linux"
+PRESETS=('default' 'fallback')
+default_image="/boot/initramfs-linux.img"
+fallback_image="/boot/initramfs-linux-fallback.img"
+fallback_options="-S autodetect"
+P
+if [ "$MOS_PORTABLE" = 1 ]; then
+  sed -i 's/^PRESETS=.*/PRESETS=('"'"'default'"'"')/; /fallback/d' "$T/etc/mkinitcpio.d/linux.preset"
+  echo 'default_options="-S autodetect"' >> "$T/etc/mkinitcpio.d/linux.preset"
+  # USB/NVMe/SATA storage drivers always present; journal in RAM to spare flash drives
+  mkdir -p "$T/etc/mkinitcpio.conf.d"   # read after materialos.conf (alphabetical), so += extends it
+  echo 'MODULES+=(usb_storage uas xhci_pci nvme ahci sd_mod)' > "$T/etc/mkinitcpio.conf.d/portable.conf"
+  mkdir -p "$T/etc/systemd/journald.conf.d"; printf '[Journal]
+Storage=volatile
+RuntimeMaxUse=64M
+' > "$T/etc/systemd/journald.conf.d/portable.conf"
+fi
+mkdir -p "$T/etc/mkinitcpio.conf.d"
+cat > "$T/etc/mkinitcpio.conf.d/materialos.conf" <<'M'
+MODULES=(btrfs)
+HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block plymouth sd-encrypt filesystems fsck)
+M
+echo '%wheel ALL=(ALL:ALL) ALL' > "$T/etc/sudoers.d/10-wheel"; chmod 440 "$T/etc/sudoers.d/10-wheel"
+
+# ---------------------------------------------------------------- 5. system config
+progress 78 "Configuring system"
+genfstab -U "$T" | grep -v '^\s*#\s*$' > "$T/etc/fstab"
+ln -sf "/usr/share/zoneinfo/$MOS_TIMEZONE" "$T/etc/localtime"
+sed -i "s/^#\(${MOS_LOCALE//./\\.} \)/\1/; s/^#\(en_US\.UTF-8 \)/\1/" "$T/etc/locale.gen"
+echo "LANG=$MOS_LOCALE" > "$T/etc/locale.conf"
+echo "KEYMAP=$MOS_KEYMAP" > "$T/etc/vconsole.conf"
+echo "$MOS_HOSTNAME" > "$T/etc/hostname"
+printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s.localdomain %s\n' "$MOS_HOSTNAME" "$MOS_HOSTNAME" > "$T/etc/hosts"
+# Hyprland keyboard layout follows the console keymap (first 2 letters is a good guess for xkb)
+XKB=${MOS_KEYMAP%%-*}; XKB=${XKB:0:2}
+sed -i "s/kb_layout = us/kb_layout = $XKB/" "$T/etc/skel/.config/hypr/hyprland.conf" "$T/etc/greetd/hyprland-greeter.conf"
+
+arch-chroot "$T" /bin/bash -e <<CH
+hwclock --systohc || true
+locale-gen >/dev/null
+if [ "$MOS_OEM" = 1 ]; then
+  # first-start setup: a locked system user runs the setup screen, then materialos-create-user makes the real account
+  useradd -r -m -d /var/lib/materialos-setup -G video,audio,input,network -s /usr/bin/nologin -c "MaterialOS Setup" setup
+  passwd -l setup >/dev/null
+  echo "setup ALL=(root) NOPASSWD: /usr/local/bin/materialos-create-user" > /etc/sudoers.d/20-materialos-setup
+  chmod 440 /etc/sudoers.d/20-materialos-setup
+  cp /etc/greetd/config-firststart.toml /etc/greetd/config.toml
+else
+  useradd -m -G wheel,video,audio,input,network -s /bin/bash -c "$MOS_FULLNAME" "$MOS_USER"
+fi
+passwd -l root >/dev/null
+systemd-tmpfiles --create /etc/tmpfiles.d/materialos.conf
+[ "$MOS_OEM" = 1 ] || echo "$MOS_USER" > /var/lib/materialos/last-user
+pacman-key --init >/dev/null 2>&1 && pacman-key --populate archlinux >/dev/null 2>&1 || true
+systemctl enable NetworkManager bluetooth greetd fstrim.timer materialos-flathub materialos-drivers cups power-profiles-daemon fwupd-refresh.timer >/dev/null 2>&1
+systemctl set-default graphical.target >/dev/null
+CH
+[ "$MOS_OEM" = 1 ] || printf '%s:%s\n' "$MOS_USER" "$USER_PW" | arch-chroot "$T" chpasswd
+
+# carry over the look chosen in the live session (to the setup user's home in first-start mode)
+LIVE_STATE=/home/material/.local/state/materialos
+if [ -d "$LIVE_STATE" ]; then
+  HOMEDIR=/home/$MOS_USER; [ "$MOS_OEM" = 1 ] && HOMEDIR=/var/lib/materialos-setup
+  D="$T$HOMEDIR/.local/state/materialos"; mkdir -p "$D"
+  for f in mode scheme blur; do [ -f "$LIVE_STATE/$f" ] && cp "$LIVE_STATE/$f" "$D/"; done
+  W=$(cat "$LIVE_STATE/wallpaper" 2>/dev/null || true)
+  if [ -f "$W" ]; then mkdir -p "$T$HOMEDIR/Pictures/Wallpapers"; cp "$W" "$T$HOMEDIR/Pictures/Wallpapers/"
+     echo "$HOMEDIR/Pictures/Wallpapers/$(basename "$W")" > "$D/wallpaper"; cp "$W" "$T/var/lib/materialos/wallpaper.jpg"; fi
+  arch-chroot "$T" chown -R "$MOS_USER:" "$HOMEDIR"
+fi
+
+# ---------------------------------------------------------------- 6. initramfs + bootloader
+progress 84 "Building initramfs"
+arch-chroot "$T" mkinitcpio -P >/dev/null 2>&1 || arch-chroot "$T" mkinitcpio -P
+
+progress 94 "Installing bootloader"
+CMDLINE="rw rootflags=subvol=@ quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"
+if [ "$MOS_ENCRYPT" = 1 ]; then
+  CMDLINE="rd.luks.name=$(blkid -s UUID -o value "$P2")=cryptroot rd.luks.options=discard root=/dev/mapper/cryptroot $CMDLINE"
+else
+  CMDLINE="root=UUID=$(blkid -s UUID -o value "$ROOTDEV") $CMDLINE"
+fi
+if [ "$UEFI" = 1 ]; then
+  if [ "$MOS_PORTABLE" = 1 ]; then
+    # removable path EFI/BOOT/BOOTX64.EFI only; no NVRAM entry, so the PC's own boot order is not touched
+    arch-chroot "$T" bootctl --esp-path=/boot --no-variables --graceful install >/dev/null
+  else
+    arch-chroot "$T" bootctl --esp-path=/boot install >/dev/null
+  fi
+  mkdir -p "$T/boot/loader/entries"
+  printf 'default materialos.conf\ntimeout 0\nconsole-mode max\neditor no\n' > "$T/boot/loader/loader.conf"
+  UC=""; for u in intel-ucode amd-ucode; do [ -f "$T/boot/$u.img" ] && UC+="initrd  /$u.img"$'\n'; done
+  printf 'title   MaterialOS\nlinux   /vmlinuz-linux\n%sinitrd  /initramfs-linux.img\noptions %s\n' "$UC" "$CMDLINE" > "$T/boot/loader/entries/materialos.conf"
+  [ "$MOS_PORTABLE" = 1 ] || printf 'title   MaterialOS (fallback)\nlinux   /vmlinuz-linux\n%sinitrd  /initramfs-linux-fallback.img\noptions %s\n' "$UC" "${CMDLINE/ quiet splash/}" > "$T/boot/loader/entries/materialos-fallback.conf"
+else
+  sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"${CMDLINE#root=UUID=* }\"|; s|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR=\"MaterialOS\"|; s|^GRUB_TIMEOUT=.*|GRUB_TIMEOUT=1|" "$T/etc/default/grub"
+  arch-chroot "$T" grub-install --target=i386-pc $([ "$MOS_PORTABLE" = 1 ] && echo --removable) "$MOS_DISK" >/dev/null
+  arch-chroot "$T" grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1
+fi
+
+progress 100 "Done"
+echo "MaterialOS installed on $MOS_DISK"

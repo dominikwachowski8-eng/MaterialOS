@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=MaterialOS
+Description=Material 3 circular progress indicator
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/materialos
+ScriptFile=/usr/share/plymouth/themes/materialos/materialos.script

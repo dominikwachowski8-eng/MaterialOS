@@ -1,0 +1,8 @@
+[Unit]
+Description=Create MaterialOS live user
+Before=greetd.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/materialos-setup-live
+[Install]
+WantedBy=multi-user.target

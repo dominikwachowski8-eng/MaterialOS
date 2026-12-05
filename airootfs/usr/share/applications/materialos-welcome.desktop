@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Setup
+Comment=Run the MaterialOS first-run setup again
+Exec=materialos-welcome
+Icon=preferences-desktop
+Terminal=false
+Type=Application
+Categories=Settings;
+StartupWMClass=org.materialos.Welcome

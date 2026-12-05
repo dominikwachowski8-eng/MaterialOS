@@ -1,0 +1,48 @@
+#!/bin/bash
+# Root helper for the first-start setup (sudo rule in /etc/sudoers.d/20-materialos-setup).
+# Reads {"user","fullname","password","flatpaks"} JSON on stdin, creates the account, copies the look
+# chosen during setup, then signs the new user in once and puts the normal sign-in screen back.
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
+[ -f /etc/sudoers.d/20-materialos-setup ] || { echo "first-start setup already finished" >&2; exit 1; }
+REQ=$(cat)
+field() { python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2],""); print("\n".join(v) if isinstance(v,list) else v)' "$REQ" "$1"; }
+U=$(field user); NAME=$(field fullname); PW=$(field password)
+[[ "$U" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid username" >&2; exit 1; }
+case "$U" in root|setup|greeter|material) echo "That username is reserved" >&2; exit 1;; esac
+id "$U" &>/dev/null && { echo "That username is already taken" >&2; exit 1; }
+[ ${#PW} -ge 4 ] || { echo "Password too short" >&2; exit 1; }
+[[ "$NAME" != *:* ]] || { echo "Name can't contain ':'" >&2; exit 1; }
+
+useradd -m -G wheel,video,audio,input,network -s /bin/bash -c "$NAME" "$U"
+printf '%s:%s\n' "$U" "$PW" | chpasswd
+H=/home/$U; SRC=/var/lib/materialos-setup/.local/state/materialos; D=$H/.local/state/materialos
+mkdir -p "$D"
+for f in mode scheme blur auto-dark-off; do [ -f "$SRC/$f" ] && cp "$SRC/$f" "$D/"; done
+W=$(cat "$SRC/wallpaper" 2>/dev/null || true)
+if [ -f "$W" ]; then
+  if [[ "$W" == /var/lib/materialos-setup/* ]]; then mkdir -p "$H/Pictures/Wallpapers"; cp "$W" "$H/Pictures/Wallpapers/"; W="$H/Pictures/Wallpapers/$(basename "$W")"; fi
+  echo "$W" > "$D/wallpaper"
+fi
+field flatpaks > "$D/pending-flatpaks"; [ -s "$D/pending-flatpaks" ] || rm -f "$D/pending-flatpaks"
+echo online > "$D/welcome-pages"      # first login shows only the Online accounts step
+chown -R "$U:$U" "$H"
+echo "$U" > /var/lib/materialos/last-user
+
+# one-time auto sign-in for the new user, then the normal greeter from then on
+rm -f /etc/sudoers.d/20-materialos-setup
+cat > /etc/greetd/config.toml <<CFG
+[terminal]
+vt = 1
+
+[initial_session]
+command = "Hyprland"
+user = "$U"
+
+[default_session]
+command = "Hyprland --config /etc/greetd/hyprland-greeter.conf"
+user = "greeter"
+CFG
+systemd-run --unit=materialos-firststart-handoff --on-active=2 /bin/sh -c '
+  pkill -u setup || true; sleep 1; systemctl restart greetd; sleep 3
+  userdel -r setup 2>/dev/null || true'

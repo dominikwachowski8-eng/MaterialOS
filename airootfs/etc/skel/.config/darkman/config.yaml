@@ -1,0 +1,6 @@
+# Location for sunrise/sunset. usegeoclue needs geoclue; otherwise set lat/lng.
+usegeoclue: true
+# lat: 52.23
+# lng: 21.01
+dbusserver: true
+portal: true

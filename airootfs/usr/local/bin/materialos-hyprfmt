@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Expand one-line `name { a = 1; b = 2 }` blocks into multi-line hyprlang (stdin -> stdout, or files in place)."""
+import re, sys
+def fmt(text):
+    out = []
+    for line in text.splitlines():
+        if "{" not in line or line.lstrip().startswith("#") or "cmd[" in line and line.count("{") == 0:
+            out.append(line); continue
+        ind = len(line) - len(line.lstrip()); depth = ind // 4; buf = ""
+        i = 0; s = line.strip()
+        # split on { } ; but not inside quotes or cmd[...] arguments
+        tokens, cur, q = [], "", None
+        for ch in s:
+            if q: cur += ch; q = None if ch == q else q; continue
+            if ch in "\"'": q = ch; cur += ch; continue
+            if ch in "{};": tokens.append(cur.strip()); tokens.append(ch); cur = ""; continue
+            cur += ch
+        tokens.append(cur.strip())
+        for t in tokens:
+            if t == "{": out[-1] += " {"; depth += 1
+            elif t == "}": depth -= 1; out.append("    " * depth + "}")
+            elif t == ";" or not t: continue
+            else: out.append("    " * depth + t)
+    return "\n".join(out) + "\n"
+if len(sys.argv) > 1:
+    for f in sys.argv[1:]:
+        t = open(f).read(); open(f, "w").write(fmt(t))
+else:
+    sys.stdout.write(fmt(sys.stdin.read()))

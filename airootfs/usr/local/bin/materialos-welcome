@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""MaterialOS first-run setup: Welcome, Wi-Fi, Account (first start), Wallpaper & style, Online accounts, Apps, Done.
+--oem       runs as the locked 'setup' user right after install and creates the real account
+--first-run runs once at the user's first login (see hyprland.conf); run it again any time from the app drawer."""
+import gi, json, os, re, subprocess, sys, threading
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+STATE = os.path.join(GLib.get_user_state_dir(), "materialos")
+os.makedirs(STATE, exist_ok=True)
+DONE = os.path.join(STATE, "setup-done")
+WALL_DIR = "/usr/share/backgrounds/materialos"
+FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+APPS = [("com.spotify.Client", "Spotify", "Music", True), ("org.videolan.VLC", "VLC", "Video player", True),
+        ("com.obsproject.Studio", "OBS Studio", "Record and stream", False), ("com.valvesoftware.Steam", "Steam", "Games", False),
+        ("org.blender.Blender", "Blender", "3D creation", False), ("org.gnome.Shotwell", "Shotwell", "Photos", False)]
+
+CSS = b"""
+.hero-icon { border-radius: 40px; min-width: 120px; min-height: 120px; background: @accent_bg_color; color: @accent_fg_color; }
+.done-icon { border-radius: 999px; min-width: 120px; min-height: 120px; background: alpha(@accent_bg_color, .25); color: @accent_color; }
+.wall { border-radius: 20px; }
+.wall-btn { padding: 0; border-radius: 22px; transition: border-radius 450ms cubic-bezier(.05,.7,.1,1); }
+.wall-btn:checked { border-radius: 12px; outline: 3px solid @accent_color; outline-offset: 3px; }
+.pill { border-radius: 999px; padding: 10px 24px; }
+.title-huge { font-size: 40px; font-weight: 400; }
+"""
+
+def sh(*c):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=20).stdout
+    except Exception: return ""
+
+def bg(cmd, done=None):
+    def work():
+        out = sh(*cmd)
+        if done: GLib.idle_add(done, out)
+    threading.Thread(target=work, daemon=True).start()
+
+def state(name, default=""):
+    try: return open(os.path.join(STATE, name)).read().strip()
+    except OSError: return default
+
+def page(icon, title, body, child=None, big=False):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=48, margin_end=48, margin_top=24,
+                  valign=Gtk.Align.CENTER if big else Gtk.Align.START, halign=Gtk.Align.FILL, hexpand=True)
+    if big:
+        ic = Gtk.Image(icon_name=icon, pixel_size=64, css_classes=["hero-icon"], halign=Gtk.Align.CENTER)
+        box.append(ic)
+    else:
+        box.append(Gtk.Image(icon_name=icon, pixel_size=36, halign=Gtk.Align.START, css_classes=["accent"]))
+    t = Gtk.Label(label=title, wrap=True, css_classes=["title-huge" if big else "title-1"], xalign=0.5 if big else 0)
+    b = Gtk.Label(label=body, wrap=True, css_classes=["dim-label"], xalign=0.5 if big else 0, justify=Gtk.Justification.CENTER if big else Gtk.Justification.LEFT)
+    box.append(t); box.append(b)
+    if child: box.append(child)
+    return box
+
+PROVIDERS = [("google", "Google", "Mail, Calendar, Contacts and Drive in Files", "goa-account-google"),
+             ("ms365", "Microsoft", "Outlook, Calendar and OneDrive", "goa-account-msn"),
+             ("imap_smtp", "Email", "Any mail account (IMAP and SMTP)", "mail-unread-symbolic"),
+             ("owncloud", "Nextcloud", "Files, Calendar and Contacts", "goa-account-owncloud")]
+OEM = "--oem" in sys.argv
+
+def goa_accounts():
+    """provider types of the accounts in GNOME Online Accounts"""
+    out = sh("gdbus", "call", "--session", "--dest", "org.gnome.OnlineAccounts", "--object-path", "/org/gnome/OnlineAccounts",
+             "--method", "org.freedesktop.DBus.ObjectManager.GetManagedObjects")
+    return set(re.findall(r"'ProviderType': <'([^']+)'>", out))
+
+def open_goa():
+    for cmd in (["gnome-online-accounts-gtk"], ["gnome-control-center", "online-accounts"]):
+        try: subprocess.Popen(cmd, start_new_session=True); return
+        except FileNotFoundError: continue
+
+class Welcome(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Welcome", default_width=820, default_height=640)
+        self.connected = None
+        self.picks = {a[0]: a[3] for a in APPS}
+
+        self.carousel = Adw.Carousel(allow_scroll_wheel=False, allow_mouse_drag=False, vexpand=True, spacing=24,
+                                     reveal_duration=450)
+        dots = Adw.CarouselIndicatorLines(carousel=self.carousel)
+        self.back = Gtk.Button(label="Back", css_classes=["flat", "pill"], opacity=0)
+        self.skip = Gtk.Button(label="Skip", css_classes=["flat", "pill"], visible=False)
+        self.next = Gtk.Button(label="Get started", css_classes=["suggested-action", "pill"])
+        self.back.connect("clicked", lambda *_: self.go(-1))
+        self.skip.connect("clicked", lambda *_: self.go(1))
+        self.next.connect("clicked", lambda *_: self.go(1))
+        bar = Gtk.CenterBox(margin_start=24, margin_end=24, margin_bottom=20, margin_top=12)
+        bar.set_start_widget(self.back); bar.set_center_widget(dots)
+        right = Gtk.Box(spacing=8); right.append(self.skip); right.append(self.next); bar.set_end_widget(right)
+
+        if OEM: keys = ["welcome", "wifi", "account", "style", "apps", "done"]
+        elif state("welcome-pages") == "online": keys = ["online", "done"]    # account was just made at first start
+        else: keys = ["welcome", "wifi", "style", "online", "apps", "done"]
+        self.keys = keys
+        for k in keys: self.carousel.append(getattr(self, "p_" + k)())
+        self.connect("notify::is-active", lambda *_: self.is_active() and hasattr(self, "goa_rows") and self.refresh_goa())
+        self.carousel.connect("page-changed", self.on_page)
+
+        tv = Adw.ToolbarView(); tv.add_top_bar(Adw.HeaderBar(show_title=False))
+        tv.set_content(self.carousel); tv.add_bottom_bar(bar)
+        self.set_content(tv)
+
+    # ---------------- pages
+    def p_welcome(self):
+        chips = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, margin_top=6)
+        lang = os.environ.get("LANG", "en_US.UTF-8").split(".")[0]
+        for icon, text in (("preferences-desktop-locale-symbolic", lang), ("input-keyboard-symbolic", sh("localectl", "status").split("Keymap:")[-1].split()[0] if "Keymap:" in sh("localectl", "status") else "us")):
+            b = Gtk.Button(css_classes=["pill"], child=Adw.ButtonContent(icon_name=icon, label=text))
+            b.connect("clicked", lambda *_: subprocess.Popen(["materialos-settings", "about"]))
+            chips.append(b)
+        return page("face-smile-big-symbolic", "Welcome to MaterialOS",
+                    "Let’s get your computer ready. It only takes a minute, and you can change everything later in Settings.", chips, big=True)
+
+    def p_wifi(self):
+        self.nets = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        self.wifi_spin = Gtk.Spinner(spinning=True, halign=Gtk.Align.START)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); box.append(self.wifi_spin); box.append(self.nets)
+        self.refresh_wifi()
+        return page("network-wireless-symbolic", "Connect to Wi-Fi", "You’ll need the internet for updates and the app store.",
+                    Gtk.ScrolledWindow(child=box, min_content_height=260, vexpand=True))
+
+    def refresh_wifi(self):
+        self.wifi_spin.set_spinning(True)
+        bg(["nmcli", "-t", "-f", "active,ssid,signal,security", "dev", "wifi", "list", "--rescan", "auto"], self.fill_wifi)
+
+    def fill_wifi(self, out):
+        while (r := self.nets.get_first_child()): self.nets.remove(r)
+        seen = set()
+        for line in out.splitlines():
+            parts = line.replace("\\:", "\x00").split(":")
+            if len(parts) < 4: continue
+            active, ssid, signal, sec = [x.replace("\x00", ":") for x in parts[:4]]
+            if not ssid or ssid in seen: continue
+            seen.add(ssid)
+            if active == "yes": self.connected = ssid
+            s = int(signal or 0)
+            row = Adw.ActionRow(title=GLib.markup_escape_text(ssid), activatable=active != "yes",
+                                subtitle="Connected" if active == "yes" else ("Secured" if sec else "Open"))
+            row.add_prefix(Gtk.Image(icon_name="network-wireless-signal-" + ("excellent" if s > 75 else "good" if s > 50 else "ok" if s > 25 else "weak") + "-symbolic"))
+            if active == "yes": row.add_suffix(Gtk.Image(icon_name="object-select-symbolic"))
+            elif sec: row.add_suffix(Gtk.Image(icon_name="channel-secure-symbolic"))
+            row.connect("activated", lambda _r, n=ssid, sc=bool(sec): self.connect_wifi(n, sc))
+            self.nets.append(row)
+        if not seen:
+            self.nets.append(Adw.ActionRow(title="No networks found", subtitle="Wired connections work automatically"))
+        self.wifi_spin.set_spinning(False); self.wifi_spin.set_visible(False)
+        self.update_buttons()
+
+    def connect_wifi(self, ssid, secured):
+        def run(pw=None):
+            self.wifi_spin.set_visible(True); self.wifi_spin.set_spinning(True)
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid] + (["password", pw] if pw else [])
+            bg(cmd, lambda _o: self.refresh_wifi())
+        if not secured: run(); return
+        dlg = Adw.AlertDialog(heading=f"Connect to {ssid}")
+        entry = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Password", activates_default=True)
+        dlg.set_extra_child(entry); dlg.add_response("cancel", "Cancel"); dlg.add_response("connect", "Connect")
+        dlg.set_response_appearance("connect", Adw.ResponseAppearance.SUGGESTED); dlg.set_default_response("connect")
+        dlg.connect("response", lambda _d, r: r == "connect" and run(entry.get_text()))
+        dlg.present(self)
+
+    def p_style(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        flow = Gtk.FlowBox(max_children_per_line=4, min_children_per_line=2, selection_mode=Gtk.SelectionMode.NONE,
+                           column_spacing=12, row_spacing=12, homogeneous=True)
+        cur = state("wallpaper"); group = None
+        walls = sorted(f for f in os.listdir(WALL_DIR) if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))) if os.path.isdir(WALL_DIR) else []
+        for f in walls[:8]:
+            path = os.path.join(WALL_DIR, f)
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, width_request=160, height_request=100, css_classes=["wall"])
+            pic.set_overflow(Gtk.Overflow.HIDDEN); pic.set_filename(path)
+            b = Gtk.ToggleButton(child=pic, css_classes=["wall-btn", "flat"], group=group, active=path == cur)
+            group = group or b
+            b.connect("toggled", lambda btn, p=path: btn.get_active() and bg(["materialos-theme", p, ""]))
+            flow.append(b)
+        box.append(flow)
+
+        prefs = Adw.PreferencesGroup()
+        dark = Adw.SwitchRow(title="Dark theme", active=state("mode", "dark") == "dark")
+        dark.connect("notify::active", lambda r, _: bg(["materialos-theme", "", "dark" if r.get_active() else "light"]))
+        auto = Adw.SwitchRow(title="Dark theme at sunset", subtitle="Uses your location to switch at sunset and sunrise",
+                             active=not os.path.exists(os.path.join(STATE, "auto-dark-off")))
+        def set_auto(r, _):
+            f = os.path.join(STATE, "auto-dark-off")
+            if r.get_active():
+                if os.path.exists(f): os.remove(f)
+            else: open(f, "w").close()
+        auto.connect("notify::active", set_auto)
+        blur = Adw.SwitchRow(title="Blur", subtitle="Frosted glass behind the bar, dock and panels", active=state("blur", "on") != "off")
+        def set_blur(r, _):
+            open(os.path.join(STATE, "blur"), "w").write("on" if r.get_active() else "off")
+            bg(["hyprctl", "keyword", "decoration:blur:enabled", "true" if r.get_active() else "false"])
+        blur.connect("notify::active", set_blur)
+        for r in (dark, auto, blur): prefs.add(r)
+        box.append(prefs)
+        return page("preferences-desktop-wallpaper-symbolic", "Wallpaper & style",
+                    "Colors across the whole system come from your wallpaper. Pick one and watch everything change.",
+                    Gtk.ScrolledWindow(child=box, min_content_height=300, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+
+    def p_apps(self):
+        grid = Gtk.FlowBox(max_children_per_line=2, min_children_per_line=2, selection_mode=Gtk.SelectionMode.NONE,
+                           column_spacing=10, row_spacing=10, homogeneous=True)
+        for app_id, name, sub, on in APPS:
+            row = Adw.ActionRow(title=name, subtitle=sub, activatable=True, css_classes=["card"])
+            row.add_prefix(Gtk.Image(icon_name=app_id, pixel_size=40) if Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).has_icon(app_id)
+                           else Gtk.Image(icon_name="application-x-executable-symbolic", pixel_size=32))
+            chk = Gtk.CheckButton(active=on, css_classes=["selection-mode"], valign=Gtk.Align.CENTER)
+            chk.connect("toggled", lambda c, i=app_id: self.picks.__setitem__(i, c.get_active()))
+            row.add_suffix(chk); row.set_activatable_widget(chk)
+            grid.append(row)
+        return page("system-software-install-symbolic", "Get some apps",
+                    "Picked apps install from Flathub in the background while you get started. Find more in Software (Super+S).", grid)
+
+    def p_account(self):
+        g = Adw.PreferencesGroup()
+        self.fullname = Adw.EntryRow(title="Your name")
+        self.username = Adw.EntryRow(title="Username")
+        self.pw1 = Adw.PasswordEntryRow(title="Password"); self.pw2 = Adw.PasswordEntryRow(title="Confirm password")
+        self.auto_user = True
+        def name_changed(*_):
+            if self.auto_user:
+                u = re.sub(r"[^a-z0-9]", "", (self.fullname.get_text().split() or [""])[0].lower())[:31]
+                self._setting = True; self.username.set_text(u); self._setting = False
+            self.update_buttons()
+        def user_changed(*_):
+            if not getattr(self, "_setting", False): self.auto_user = False
+            self.update_buttons()
+        self.fullname.connect("changed", name_changed); self.username.connect("changed", user_changed)
+        for w in (self.pw1, self.pw2): w.connect("changed", lambda *_: self.update_buttons())
+        for w in (self.fullname, self.username, self.pw1, self.pw2): g.add(w)
+        self.acct_hint = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label", "caption"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); box.append(g); box.append(self.acct_hint)
+        return page("avatar-default-symbolic", "Make your account", "This is how you sign in to MaterialOS. You can add Google or email accounts once you’re in.", box)
+
+    def account_error(self):
+        u, a, b = self.username.get_text(), self.pw1.get_text(), self.pw2.get_text()
+        if not self.fullname.get_text().strip(): return "Enter your name"
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", u) or u in ("root", "setup", "greeter", "material"): return "Username: lowercase letters and numbers, starting with a letter"
+        if len(a) < 4: return "Password needs at least 4 characters"
+        if a != b: return "Passwords don’t match"
+        return ""
+
+    def p_online(self):
+        g = Adw.PreferencesGroup()
+        self.goa_rows = {}
+        for key, name, sub, icon in PROVIDERS:
+            row = Adw.ActionRow(title=name, subtitle=sub, activatable=True)
+            row.add_prefix(Gtk.Image(icon_name=icon, pixel_size=32))
+            st = Gtk.Label(css_classes=["dim-label"]); row.add_suffix(st); row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", lambda *_: open_goa())
+            self.goa_rows[key] = (row, st); g.add(row)
+        self.refresh_goa()
+        return page("goa-panel-symbolic", "Online accounts",
+                    "Sign in with Google or your email to get mail, calendar, contacts and cloud files across MaterialOS. "
+                    "You sign in on the provider’s own page; MaterialOS never sees your password.", g)
+
+    def refresh_goa(self):
+        def fill(_o=None):
+            have = self._goa
+            for key, (row, st) in self.goa_rows.items():
+                st.set_label("Connected" if key in have or (key == "ms365" and "exchange" in have) else "")
+            self.connected_accounts = [n for k, n, *_ in PROVIDERS if k in have]
+        def work():
+            self._goa = goa_accounts(); GLib.idle_add(fill)
+        threading.Thread(target=work, daemon=True).start()
+
+    def p_done(self):
+        self.summary = Gtk.Label(wrap=True, css_classes=["dim-label"], justify=Gtk.Justification.CENTER)
+        keys = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, margin_top=6)
+        for k in ("Super · app drawer", "Super+N · Quick Settings", "Super+L · lock"):
+            keys.append(Gtk.Label(label=k, css_classes=["card", "caption"], margin_start=0))
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER, margin_start=48, margin_end=48)
+        b.append(Gtk.Image(icon_name="object-select-symbolic", pixel_size=64, css_classes=["done-icon"], halign=Gtk.Align.CENTER))
+        b.append(Gtk.Label(label="You’re all set", css_classes=["title-huge"]))
+        b.append(self.summary); b.append(keys)
+        return b
+
+    # ---------------- navigation
+    def go(self, d):
+        i = int(round(self.carousel.get_position()))
+        n = self.carousel.get_n_pages()
+        if i == n - 1 and d > 0: return self.finish()
+        self.carousel.scroll_to(self.carousel.get_nth_page(max(0, min(n - 1, i + d))), True)
+
+    def on_page(self, _c, i):
+        k = self.keys[i]
+        if k == "done" and self.keys == ["online", "done"]:
+            acc = getattr(self, "connected_accounts", [])
+            self.summary.set_label((f"{', '.join(acc)} connected. " if acc else "") + "Your desktop is ready.")
+        elif k == "done":
+            picked = [a[1] for a in APPS if self.picks[a[0]]]
+            txt = (f"Connected to {self.connected}. " if self.connected else "")
+            txt += f"{', '.join(picked)} {'are' if len(picked) > 1 else 'is'} installing in the background." if picked else "Your desktop is ready."
+            self.summary.set_label(txt)
+        if k == "wifi": self.refresh_wifi()
+        self.update_buttons()
+
+    def update_buttons(self):
+        i = int(round(self.carousel.get_position())); k = self.keys[i]; last = len(self.keys) - 1
+        self.back.set_opacity(1 if 0 < i < last else 0); self.back.set_sensitive(0 < i < last)
+        self.skip.set_visible((k == "wifi" and not self.connected) or (k == "online" and not getattr(self, "connected_accounts", [])))
+        err = self.account_error() if k == "account" else ""
+        self.next.set_sensitive(not err)
+        if k == "account": self.acct_hint.set_label(err)
+        self.next.set_label("Get started" if k == "welcome" else "Start using MaterialOS" if i == last else "Next")
+
+    def finish(self):
+        ids = [a[0] for a in APPS if self.picks[a[0]]]
+        if OEM:
+            # hand over to the root helper: it makes the account, copies this look over and signs the new user in
+            req = json.dumps({"user": self.username.get_text(), "fullname": self.fullname.get_text().strip(),
+                              "password": self.pw1.get_text(), "flatpaks": ids})
+            self.next.set_sensitive(False); self.next.set_label("Creating your account…")
+            def work():
+                r = subprocess.run(["sudo", "-n", "/usr/local/bin/materialos-create-user"], input=req, text=True, capture_output=True)
+                GLib.idle_add(lambda: r.returncode == 0 or self.create_failed(r.stderr))
+            threading.Thread(target=work, daemon=True).start()
+            return
+        open(DONE, "w").close()
+        try: os.remove(os.path.join(STATE, "welcome-pages"))
+        except OSError: pass
+        pending = os.path.join(STATE, "pending-flatpaks")
+        if os.path.exists(pending):
+            ids += [l.strip() for l in open(pending) if l.strip() and l.strip() not in ids]; os.remove(pending)
+        if ids:
+            script = (f"flatpak remote-add --user --if-not-exists flathub {FLATHUB} && "
+                      f"notify-send -a Software -i system-software-install 'Installing apps' '{len(ids)} apps are downloading from Flathub' && "
+                      f"flatpak install --user -y --noninteractive flathub {' '.join(ids)} && "
+                      "notify-send -a Software -i system-software-install 'Apps ready' 'Your new apps are in the app drawer' || "
+                      "notify-send -a Software -u critical 'App install failed' 'Open Software to try again'")
+            subprocess.Popen(["sh", "-c", script], start_new_session=True)
+        self.close()
+
+    def create_failed(self, err):
+        self.next.set_sensitive(True); self.next.set_label("Start using MaterialOS")
+        d = Adw.AlertDialog(heading="Couldn’t create your account", body=err.strip() or "Unknown error")
+        d.add_response("ok", "OK"); d.present(self)
+
+class App(Adw.Application):
+    def __init__(self): super().__init__(application_id="org.materialos.Welcome")
+    def do_activate(self):
+        if not self.props.active_window:
+            css = Gtk.CssProvider(); css.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Welcome(self)
+        self.props.active_window.present()
+
+if __name__ == "__main__":
+    if "--first-run" in sys.argv and os.path.exists(DONE): sys.exit(0)
+    App().run([a for a in sys.argv if a not in ("--first-run", "--oem")])

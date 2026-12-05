@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""MaterialOS Settings — GTK4 + libadwaita, laid out like Android Settings."""
+import gi, json, os, platform, shutil, socket, subprocess, threading
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+STATE = os.path.join(GLib.get_user_state_dir(), "materialos")
+os.makedirs(STATE, exist_ok=True)
+SCHEMES = [("scheme-tonal-spot", "Tonal spot (default)"), ("scheme-vibrant", "Vibrant"), ("scheme-expressive", "Expressive"),
+           ("scheme-content", "Content"), ("scheme-fidelity", "Fidelity"), ("scheme-neutral", "Neutral"),
+           ("scheme-rainbow", "Rainbow"), ("scheme-fruit-salad", "Fruit salad"), ("scheme-monochrome", "Monochrome")]
+WALL_DIRS = ["/usr/share/backgrounds/materialos", os.path.expanduser("~/Pictures/Wallpapers")]
+
+def read_state(name, default=""):
+    try: return open(os.path.join(STATE, name)).read().strip()
+    except OSError: return default
+
+def sh(*cmd):
+    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except Exception: return ""
+
+def bg(cmd, done=None):
+    """Run a command off the UI thread; call done(stdout) on the main loop."""
+    def work():
+        out = sh(*cmd)
+        if done: GLib.idle_add(done, out)
+    threading.Thread(target=work, daemon=True).start()
+
+def apply_theme(wall="", mode=""):
+    bg(["materialos-theme", wall or read_state("wallpaper"), mode or read_state("mode", "dark")])
+
+CSS = b"""
+.hero { border-radius: 28px; }
+.wall-thumb { border-radius: 16px; }
+.wall-thumb.selected { outline: 3px solid @accent_color; outline-offset: 2px; }
+.category row { min-height: 64px; }
+.cat-icon { border-radius: 999px; min-width: 40px; min-height: 40px; background: alpha(@accent_bg_color, 0.18); color: @accent_color; }
+.pill { border-radius: 999px; padding: 6px 18px; }
+.pill-card { border-radius: 48px; transition: border-radius 350ms cubic-bezier(.05,.7,.1,1); }
+.pill-card:checked { border-radius: 20px; background: @accent_bg_color; color: @accent_fg_color; }
+"""
+
+# ---------------------------------------------------------------- pages
+def page(title):
+    p = Adw.PreferencesPage(title=title)
+    return p
+
+def wallpaper_page(win):
+    p = page("Appearance")
+    g = Adw.PreferencesGroup()
+    hero = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, height_request=240, css_classes=["hero"])
+    hero.set_overflow(Gtk.Overflow.HIDDEN)
+    def show_current():
+        w = read_state("wallpaper")
+        if w and os.path.exists(w): hero.set_filename(w)
+    show_current(); g.add(hero); p.add(g)
+
+    g2 = Adw.PreferencesGroup(title="Wallpapers")
+    flow = Gtk.FlowBox(max_children_per_line=4, min_children_per_line=2, selection_mode=Gtk.SelectionMode.NONE,
+                       column_spacing=10, row_spacing=10, homogeneous=True)
+    def set_wall(path):
+        apply_theme(path); GLib.timeout_add(600, lambda: (show_current(), False)[1])
+    for d in WALL_DIRS:
+        if not os.path.isdir(d): continue
+        for f in sorted(os.listdir(d)):
+            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                path = os.path.join(d, f)
+                pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, width_request=150, height_request=96, css_classes=["wall-thumb"])
+                pic.set_overflow(Gtk.Overflow.HIDDEN); pic.set_filename(path)
+                btn = Gtk.Button(child=pic, css_classes=["flat"]); btn.connect("clicked", lambda _b, p=path: set_wall(p))
+                flow.append(btn)
+    g2.add(flow)
+    choose = Adw.ButtonRow(title="Choose from files…", start_icon_name="folder-pictures-symbolic") if hasattr(Adw, "ButtonRow") \
+        else Adw.ActionRow(title="Choose from files…", activatable=True)
+    def pick(*_):
+        dlg = Gtk.FileDialog(title="Choose wallpaper")
+        f = Gtk.FileFilter(); f.add_mime_type("image/*"); dlg.set_default_filter(f)
+        def done(d, r):
+            try: file = d.open_finish(r)
+            except GLib.Error: return   # cancelled
+            if file: set_wall(file.get_path())
+        dlg.open(win, None, done)
+    choose.connect("activated", pick)
+    g2.add(choose); p.add(g2)
+
+    g3 = Adw.PreferencesGroup(title="Style")
+    dark = Adw.SwitchRow(title="Dark theme", subtitle="Use dark surfaces everywhere", active=read_state("mode", "dark") == "dark")
+    dark.connect("notify::active", lambda r, _: apply_theme(mode="dark" if r.get_active() else "light"))
+    g3.add(dark)
+    auto = Adw.SwitchRow(title="Automatic dark theme", subtitle="Switch at sunset and sunrise",
+                         active=not os.path.exists(os.path.join(STATE, "auto-dark-off")))
+    def toggle_auto(r, _):
+        f = os.path.join(STATE, "auto-dark-off")
+        if r.get_active():
+            if os.path.exists(f): os.remove(f)
+        else: open(f, "w").close()
+    auto.connect("notify::active", toggle_auto); g3.add(auto)
+    scheme = Adw.ComboRow(title="Color style", subtitle="How colors are pulled from the wallpaper",
+                          model=Gtk.StringList.new([s[1] for s in SCHEMES]))
+    cur = read_state("scheme", SCHEMES[0][0]); scheme.set_selected(next((i for i, s in enumerate(SCHEMES) if s[0] == cur), 0))
+    def set_scheme(r, _):
+        open(os.path.join(STATE, "scheme"), "w").write(SCHEMES[r.get_selected()][0]); apply_theme()
+    scheme.connect("notify::selected", set_scheme); g3.add(scheme)
+    blur = Adw.SwitchRow(title="Blur", subtitle="Frosted glass behind the bar, dock and panels",
+                         active=read_state("blur", "on") != "off")
+    def set_blur(r, _):
+        on = r.get_active()
+        open(os.path.join(STATE, "blur"), "w").write("on" if on else "off")
+        bg(["hyprctl", "keyword", "decoration:blur:enabled", "true" if on else "false"])
+    blur.connect("notify::active", set_blur); g3.add(blur)
+    look = Adw.ComboRow(title="Look", subtitle="Material, or iOS-style with squircle icons, a rounded dock and the Inter font",
+                        model=Gtk.StringList.new(["Material", "iOS-style"]))
+    look.set_selected(1 if read_state("look", "material") == "ios" else 0)
+    def set_look(r, _):
+        ios = r.get_selected() == 1
+        open(os.path.join(STATE, "look"), "w").write("ios" if ios else "material")
+        bg(["gsettings", "set", "org.gnome.desktop.interface", "font-name", "Inter 11" if ios else "Roboto Flex 11"])
+    look.connect("notify::selected", set_look); g3.add(look)
+    p.add(g3)
+
+    g4 = Adw.PreferencesGroup(title="Dock")
+    dock_cfg = os.path.expanduser("~/.config/materialos/dock.json")
+    try: cfg = json.load(open(dock_cfg))
+    except Exception: cfg = {"pinned": [], "autohide": False}
+    ah = Adw.SwitchRow(title="Auto-hide dock", active=cfg.get("autohide", False))
+    def set_ah(r, _):
+        cfg["autohide"] = r.get_active(); os.makedirs(os.path.dirname(dock_cfg), exist_ok=True); json.dump(cfg, open(dock_cfg, "w"))
+    ah.connect("notify::active", set_ah); g4.add(ah); p.add(g4)
+    return p
+
+def network_page(win):
+    p = page("Network & internet")
+    g = Adw.PreferencesGroup(title="Wi-Fi")
+    sw = Adw.SwitchRow(title="Use Wi-Fi", active="enabled" in sh("nmcli", "radio", "wifi"))
+    g.add(sw); p.add(g)
+    nets = Adw.PreferencesGroup(title="Available networks")
+    spinner = Gtk.Spinner(spinning=True); nets.set_header_suffix(spinner)
+    p.add(nets)
+    rows = []
+
+    def connect(ssid, secured):
+        if not secured: bg(["nmcli", "dev", "wifi", "connect", ssid], lambda _: refresh()); return
+        dlg = Adw.AlertDialog(heading=f"Connect to {ssid}")
+        entry = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Password")
+        dlg.set_extra_child(entry); dlg.add_response("cancel", "Cancel"); dlg.add_response("connect", "Connect")
+        dlg.set_response_appearance("connect", Adw.ResponseAppearance.SUGGESTED); dlg.set_default_response("connect")
+        def resp(_d, r):
+            if r == "connect": bg(["nmcli", "dev", "wifi", "connect", ssid, "password", entry.get_text()], lambda _: refresh())
+        dlg.connect("response", resp); dlg.present(win)
+
+    def fill(out):
+        for r in rows: nets.remove(r)
+        rows.clear(); seen = set()
+        for line in out.splitlines():
+            parts = line.replace("\\:", "\x00").split(":")
+            if len(parts) < 4: continue
+            active, ssid, signal, sec = [x.replace("\x00", ":") for x in parts[:4]]
+            if not ssid or ssid in seen: continue
+            seen.add(ssid)
+            s = int(signal or 0); icon = "network-wireless-signal-" + ("excellent" if s > 75 else "good" if s > 50 else "ok" if s > 25 else "weak") + "-symbolic"
+            row = Adw.ActionRow(title=GLib.markup_escape_text(ssid), subtitle="Connected" if active == "yes" else ("Secured" if sec else "Open"),
+                                activatable=active != "yes")
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            if sec: row.add_suffix(Gtk.Image(icon_name="channel-secure-symbolic"))
+            row.connect("activated", lambda _r, n=ssid, sc=bool(sec): connect(n, sc))
+            nets.add(row); rows.append(row)
+        spinner.set_spinning(False)
+    def refresh():
+        spinner.set_spinning(True)
+        bg(["nmcli", "-t", "-f", "active,ssid,signal,security", "dev", "wifi", "list", "--rescan", "auto"], fill)
+    sw.connect("notify::active", lambda r, _: bg(["nmcli", "radio", "wifi", "on" if r.get_active() else "off"], lambda _: refresh()))
+    refresh()
+
+    g2 = Adw.PreferencesGroup(title="More")
+    adv = Adw.ActionRow(title="Advanced network settings", subtitle="VPN, Ethernet, proxies", activatable=True)
+    adv.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic"))
+    adv.connect("activated", lambda *_: subprocess.Popen(["nm-connection-editor"]))
+    bt = Adw.ActionRow(title="Bluetooth", subtitle="Pair and manage devices", activatable=True)
+    bt.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic"))
+    bt.connect("activated", lambda *_: subprocess.Popen(["blueman-manager"]))
+    g2.add(adv); g2.add(bt); p.add(g2)
+    return p
+
+def display_page(win):
+    p = page("Display")
+    try: mons = json.loads(sh("hyprctl", "monitors", "-j") or "[]")
+    except json.JSONDecodeError: mons = []
+    conf = os.path.expanduser("~/.config/hypr/monitors.conf")
+    scales = ["1", "1.25", "1.5", "1.75", "2"]
+    for m in mons:
+        g = Adw.PreferencesGroup(title=m["name"], description=f'{m.get("make","")} {m.get("model","")}'.strip())
+        modes = sorted(set(m.get("availableModes", [])), key=lambda s: (-int(s.split("x")[0]), s)) or [f'{m["width"]}x{m["height"]}@{m["refreshRate"]:.2f}Hz']
+        cur_mode = f'{m["width"]}x{m["height"]}@{m["refreshRate"]:.2f}Hz'
+        res = Adw.ComboRow(title="Resolution", model=Gtk.StringList.new(modes))
+        res.set_selected(next((i for i, x in enumerate(modes) if x == cur_mode), 0))
+        sc = Adw.ComboRow(title="Scale", model=Gtk.StringList.new([f"{float(s)*100:.0f}%" for s in scales]))
+        sc.set_selected(next((i for i, s in enumerate(scales) if abs(float(s) - m["scale"]) < 0.01), 0))
+        def apply(*_a, name=m["name"], res=res, sc=sc, modes=modes):
+            line = f"{name},{modes[res.get_selected()].replace('Hz','')},auto,{scales[sc.get_selected()]}"
+            sh("hyprctl", "keyword", "monitor", line)
+            lines = [l for l in (open(conf).read().splitlines() if os.path.exists(conf) else []) if not l.startswith(f"monitor = {name},")]
+            open(conf, "w").write("\n".join(lines + [f"monitor = {line}"]) + "\n")
+        res.connect("notify::selected", apply); sc.connect("notify::selected", apply)
+        g.add(res); g.add(sc); p.add(g)
+
+    g = Adw.PreferencesGroup(title="Brightness & color")
+    if shutil.which("brightnessctl") and sh("brightnessctl", "-l").count("backlight"):
+        try: cur = int(sh("brightnessctl", "g")) * 100 // max(1, int(sh("brightnessctl", "m")))
+        except ValueError: cur = 50
+        row = Adw.ActionRow(title="Brightness")
+        sl = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, 100, 1); sl.set_value(cur); sl.set_hexpand(True)
+        sl.connect("value-changed", lambda s: bg(["brightnessctl", "-q", "s", f"{int(s.get_value())}%"])); row.add_suffix(sl); g.add(row)
+    nl = Adw.SwitchRow(title="Night Light", subtitle="Tint the screen amber (4000 K)", active=bool(sh("pgrep", "-x", "hyprsunset")))
+    nl.connect("notify::active", lambda r, _: subprocess.Popen(["hyprsunset", "-t", "4000"]) if r.get_active() else sh("pkill", "-x", "hyprsunset"))
+    g.add(nl); p.add(g)
+    return p
+
+def sound_page(win):
+    p = page("Sound")
+    g = Adw.PreferencesGroup(title="Output")
+    try: sinks = json.loads(sh("pactl", "-f", "json", "list", "sinks") or "[]")
+    except json.JSONDecodeError: sinks = []
+    default = sh("pactl", "get-default-sink").strip()
+    if sinks:
+        dev = Adw.ComboRow(title="Output device", model=Gtk.StringList.new([s.get("description", s["name"]) for s in sinks]))
+        dev.set_selected(next((i for i, s in enumerate(sinks) if s["name"] == default), 0))
+        dev.connect("notify::selected", lambda r, _: bg(["pactl", "set-default-sink", sinks[r.get_selected()]["name"]]))
+        g.add(dev)
+    def vol_row(title, target):
+        out = sh("wpctl", "get-volume", target)
+        try: v = float(out.split()[1]) * 100
+        except (IndexError, ValueError): v = 50
+        row = Adw.ActionRow(title=title)
+        sl = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1); sl.set_value(v); sl.set_hexpand(True)
+        sl.connect("value-changed", lambda s: bg(["wpctl", "set-volume", target, f"{s.get_value()/100:.2f}"]))
+        row.add_suffix(sl); return row
+    g.add(vol_row("Volume", "@DEFAULT_AUDIO_SINK@")); p.add(g)
+    g2 = Adw.PreferencesGroup(title="Input")
+    g2.add(vol_row("Microphone", "@DEFAULT_AUDIO_SOURCE@")); p.add(g2)
+    g3 = Adw.PreferencesGroup(title="Notifications")
+    sounds = Adw.SwitchRow(title="Event sounds", active=Gio.Settings.new("org.gnome.desktop.sound").get_boolean("event-sounds"))
+    sounds.connect("notify::active", lambda r, _: Gio.Settings.new("org.gnome.desktop.sound").set_boolean("event-sounds", r.get_active()))
+    g3.add(sounds); p.add(g3)
+    return p
+
+def apps_page(win):
+    p = page("Apps")
+    g = Adw.PreferencesGroup(title="Default apps")
+    for label, mime in [("Browser", "x-scheme-handler/https"), ("Files", "inode/directory"), ("Text editor", "text/plain"), ("Images", "image/png")]:
+        apps = Gio.AppInfo.get_all_for_type(mime)
+        if not apps: continue
+        d = Gio.AppInfo.get_default_for_type(mime, False)
+        row = Adw.ComboRow(title=label, model=Gtk.StringList.new([a.get_display_name() for a in apps]))
+        row.set_selected(next((i for i, a in enumerate(apps) if d and a.get_id() == d.get_id()), 0))
+        def setdef(r, _, apps=apps, mime=mime):
+            a = apps[r.get_selected()]; a.set_as_default_for_type(mime)
+            if mime == "x-scheme-handler/https": a.set_as_default_for_type("x-scheme-handler/http"); a.set_as_default_for_type("text/html")
+        row.connect("notify::selected", setdef); g.add(row)
+    p.add(g)
+    g2 = Adw.PreferencesGroup(title="All apps")
+    search = Gtk.SearchEntry(placeholder_text="Search apps", margin_bottom=8); g2.set_header_suffix(None)
+    p.add(g2); g2.add(search)
+    rows = []
+    for a in sorted((a for a in Gio.AppInfo.get_all() if a.should_show()), key=lambda a: a.get_display_name().lower()):
+        row = Adw.ActionRow(title=GLib.markup_escape_text(a.get_display_name()), subtitle=GLib.markup_escape_text(a.get_description() or ""), activatable=True)
+        row.set_subtitle_lines(1)
+        if a.get_icon(): row.add_prefix(Gtk.Image(gicon=a.get_icon(), pixel_size=32))
+        open_btn = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, css_classes=["pill"])
+        open_btn.connect("clicked", lambda _b, a=a: a.launch([], None)); row.add_suffix(open_btn)
+        g2.add(row); rows.append((a.get_display_name().lower(), row))
+    search.connect("search-changed", lambda s: [r.set_visible(s.get_text().lower() in n) for n, r in rows])
+    return p
+
+def about_page(win):
+    p = page("About")
+    osr = dict(l.split("=", 1) for l in open("/etc/os-release").read().splitlines() if "=" in l)
+    g = Adw.PreferencesGroup()
+    banner = Adw.StatusPage(icon_name="computer-symbolic", title=socket.gethostname(), description=osr.get("PRETTY_NAME", "MaterialOS").strip('"'))
+    g.add(banner); p.add(g)
+    mem = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1]) // 1024
+    cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.processor())
+    gpu = next((l.split(": ", 1)[1] for l in sh("lspci").splitlines() if "VGA" in l or "3D" in l), "Unknown")
+    st = os.statvfs("/"); disk = f"{(st.f_blocks - st.f_bfree) * st.f_frsize // 2**30} GB used of {st.f_blocks * st.f_frsize // 2**30} GB"
+    g2 = Adw.PreferencesGroup(title="Device")
+    for t, v in [("Processor", cpu), ("Memory", f"{mem/1024:.1f} GB"), ("Graphics", gpu), ("Storage", disk),
+                 ("Graphics driver", (json.load(open("/run/materialos/drivers.json")).get("gpu_driver") if os.path.exists("/run/materialos/drivers.json") else "Unknown")),
+                 ("Kernel", platform.release()), ("Desktop", "Hyprland + Quickshell (Wayland)")]:
+        r = Adw.ActionRow(title=t, subtitle=GLib.markup_escape_text(v), subtitle_selectable=True); r.add_css_class("property"); g2.add(r)
+    p.add(g2)
+    return p
+
+def assistant_page(win):
+    p = page("Assistant")
+    cfg_path = os.path.expanduser("~/.config/materialos/ai.json")
+    try: cfg = json.load(open(cfg_path))
+    except (OSError, ValueError): cfg = {}
+    cfg = {"provider": "gemini", "model": "gemini-2.5-flash", "local_model": "llama3.2", **cfg}
+    def save():
+        os.makedirs(os.path.dirname(cfg_path), exist_ok=True); json.dump(cfg, open(cfg_path, "w"), indent=2)
+
+    g = Adw.PreferencesGroup(title="AI provider", description="The Assistant opens with Super+A or from the dock.")
+    gem = Gtk.CheckButton(); loc = Gtk.CheckButton(group=gem)
+    r1 = Adw.ActionRow(title="Google AI (Gemini)", subtitle="Fast and capable. Your questions are sent to Google.", activatable_widget=gem)
+    r1.add_prefix(gem)
+    r2 = Adw.ActionRow(title="On this computer", subtitle="Private and offline via Ollama. Needs a few GB and a good GPU.", activatable_widget=loc)
+    r2.add_prefix(loc)
+    (gem if cfg["provider"] == "gemini" else loc).set_active(True)
+    g.add(r1); g.add(r2); p.add(g)
+
+    gg = Adw.PreferencesGroup(title="Google AI")
+    key = Adw.PasswordEntryRow(title="API key", show_apply_button=True)
+    have = os.path.exists(os.path.expanduser("~/.config/materialos/ai-key"))
+    key.set_title("API key (saved)" if have else "API key")
+    def set_key(row):
+        subprocess.run(["materialos-ai", "--set-key"], input=row.get_text(), text=True)
+        row.set_text(""); row.set_title("API key (saved)")
+        subprocess.Popen(["notify-send", "-a", "Settings", "Google AI key saved"])
+    key.connect("apply", set_key)
+    get = Adw.ActionRow(title="Get a free key", subtitle="aistudio.google.com → Get API key", activatable=True)
+    get.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic"))
+    get.connect("activated", lambda *_: subprocess.Popen(["xdg-open", "https://aistudio.google.com/apikey"]))
+    models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"]
+    mrow = Adw.ComboRow(title="Model", model=Gtk.StringList.new(models))
+    if cfg["model"] in models: mrow.set_selected(models.index(cfg["model"]))
+    def set_model(r, _): cfg["model"] = models[r.get_selected()]; save()
+    mrow.connect("notify::selected", set_model)
+    for r in (key, get, mrow): gg.add(r)
+    p.add(gg)
+
+    gl = Adw.PreferencesGroup(title="On this computer")
+    lm = Adw.EntryRow(title="Model name", text=cfg["local_model"], show_apply_button=True)
+    def set_local(row): cfg["local_model"] = row.get_text().strip() or "llama3.2"; save()
+    lm.connect("apply", set_local)
+    dl = Adw.ActionRow(title="Download the model", subtitle="Runs ollama pull in the background", activatable=True)
+    dl.add_suffix(Gtk.Image(icon_name="folder-download-symbolic"))
+    def pull(*_):
+        subprocess.Popen(["notify-send", "-a", "Settings", f"Downloading {cfg['local_model']}…"])
+        bg(["sh", "-c", f"ollama pull '{cfg['local_model']}' && notify-send -a Assistant 'Model ready' '{cfg['local_model']} is downloaded'"])
+    dl.connect("activated", pull)
+    gl.add(lm); gl.add(dl); p.add(gl)
+
+    def set_provider(*_):
+        cfg["provider"] = "gemini" if gem.get_active() else "local"; save()
+        gg.set_sensitive(cfg["provider"] == "gemini"); gl.set_sensitive(cfg["provider"] == "local")
+        if cfg["provider"] == "local": bg(["pkexec", "systemctl", "enable", "--now", "ollama.service"])
+    gem.connect("toggled", set_provider); set_provider()
+
+    gh = Adw.PreferencesGroup()
+    clr = Adw.ActionRow(title="Clear conversation history", activatable=True)
+    clr.connect("activated", lambda *_: (subprocess.run(["materialos-ai", "--reset"]), subprocess.Popen(["notify-send", "-a", "Settings", "History cleared"])))
+    gh.add(clr); p.add(gh)
+    return p
+
+def lockscreen_page(win):
+    p = page("Lock screen")
+    cfg = {"STYLE": "stacked", "COLOR": "primary", "SIZE": "M", "DATE": "1", "GLANCE": "1"}
+    try:
+        for l in open(os.path.join(STATE, "lockstyle")):
+            k, _, v = l.strip().partition("="); cfg[k] = v
+    except OSError: pass
+    def save():
+        bg(["materialos-lockstyle", cfg["STYLE"], cfg["COLOR"], cfg["SIZE"], cfg["DATE"], cfg["GLANCE"]])
+
+    g = Adw.PreferencesGroup(title="Clock style")
+    styles = [("stacked", "Stacked", "12\n30", 500), ("classic", "Classic", "12:30", 400), ("thin", "Thin", "12:30", 200),
+              ("bubble", "Bubble", "12 30", 800), ("minimal", "Minimal", "12:30", 500)]
+    flow = Gtk.FlowBox(max_children_per_line=5, min_children_per_line=3, selection_mode=Gtk.SelectionMode.NONE,
+                       column_spacing=10, row_spacing=10, homogeneous=True)
+    group = None
+    for key, name, sample, weight in styles:
+        lbl = Gtk.Label(use_markup=True, justify=Gtk.Justification.CENTER,
+                        label=f'<span size="x-large" weight="{weight}">{sample}</span>\n<span size="small">{name}</span>')
+        b = Gtk.ToggleButton(child=lbl, height_request=96, css_classes=["pill-card"], active=cfg["STYLE"] == key, group=group)
+        group = group or b
+        b.connect("toggled", lambda btn, k=key: btn.get_active() and (cfg.update(STYLE=k), save()))
+        flow.append(b)
+    g.add(flow); p.add(g)
+
+    g2 = Adw.PreferencesGroup(title="Look")
+    colors = [("primary", "Primary"), ("tertiary", "Tertiary"), ("primary_container", "Primary container"), ("white", "White")]
+    col = Adw.ComboRow(title="Clock color", subtitle="Taken from your wallpaper palette", model=Gtk.StringList.new([c[1] for c in colors]))
+    col.set_selected(next((i for i, c in enumerate(colors) if c[0] == cfg["COLOR"]), 0))
+    col.connect("notify::selected", lambda r, _: (cfg.update(COLOR=colors[r.get_selected()][0]), save()))
+    sizes = ["S", "M", "L"]
+    size = Adw.ComboRow(title="Clock size", model=Gtk.StringList.new(["Small", "Medium", "Large"]))
+    size.set_selected(sizes.index(cfg["SIZE"]) if cfg["SIZE"] in sizes else 1)
+    size.connect("notify::selected", lambda r, _: (cfg.update(SIZE=sizes[r.get_selected()]), save()))
+    g2.add(col); g2.add(size); p.add(g2)
+
+    g3 = Adw.PreferencesGroup(title="Show on lock screen")
+    for key, title, sub in [("DATE", "Date", None), ("GLANCE", "At a glance", "Weather, day and battery")]:
+        r = Adw.SwitchRow(title=title, active=cfg[key] == "1")
+        if sub: r.set_subtitle(sub)
+        r.connect("notify::active", lambda row, _, k=key: (cfg.update({k: "1" if row.get_active() else "0"}), save()))
+        g3.add(r)
+    p.add(g3)
+
+    g4 = Adw.PreferencesGroup()
+    prev = Adw.ButtonRow(title="Preview lock screen", start_icon_name="system-lock-screen-symbolic") if hasattr(Adw, "ButtonRow")         else Adw.ActionRow(title="Preview lock screen", activatable=True)
+    prev.connect("activated", lambda *_: subprocess.Popen(["hyprlock"]))
+    g4.add(prev); p.add(g4)
+    return p
+
+CATEGORIES = [
+    ("wallpaper", "Appearance", "Wallpaper, dark theme, blur, Material or iOS-style", "preferences-desktop-wallpaper-symbolic", wallpaper_page),
+    ("lockscreen", "Lock screen", "Clock style, color, what's shown", "system-lock-screen-symbolic", lockscreen_page),
+    ("network", "Network & internet", "Wi-Fi, Bluetooth, VPN", "network-wireless-symbolic", network_page),
+    ("display", "Display", "Resolution, scale, night light", "video-display-symbolic", display_page),
+    ("sound", "Sound", "Volume, output, microphone", "audio-speakers-symbolic", sound_page),
+    ("assistant", "Assistant", "Google AI, local model, history", "starred-symbolic", assistant_page),
+    ("apps", "Apps", "Default apps, all apps", "view-app-grid-symbolic", apps_page),
+    ("about", "About", "Device name, system info", "help-about-symbolic", about_page),
+]
+
+class Win(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Settings", default_width=980, default_height=720)
+        self.split = Adw.NavigationSplitView(min_sidebar_width=300, max_sidebar_width=340)
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 700sp"))
+        bp.add_setter(self.split, "collapsed", True); self.add_breakpoint(bp)
+
+        side = Adw.ToolbarView(); side.add_top_bar(Adw.HeaderBar(show_title=False))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=12, margin_end=12, margin_bottom=12)
+        box.append(Gtk.Label(label="Settings", xalign=0, css_classes=["title-1"], margin_start=8, margin_bottom=4))
+        self.list = Gtk.ListBox(css_classes=["boxed-list", "category"], selection_mode=Gtk.SelectionMode.SINGLE)
+        for key, title, sub, icon, _ in CATEGORIES:
+            row = Adw.ActionRow(title=title, subtitle=sub, activatable=True); row.key = key
+            ic = Gtk.Image(icon_name=icon, css_classes=["cat-icon"], pixel_size=20); row.add_prefix(ic)
+            self.list.append(row)
+        self.list.connect("row-activated", lambda _l, r: self.open(r.key))
+        box.append(self.list)
+        side.set_content(Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.split.set_sidebar(Adw.NavigationPage(title="Settings", child=side))
+        self.set_content(self.split)
+        self.open("wallpaper")
+
+    def open(self, key):
+        _, title, _, _, build = next(c for c in CATEGORIES if c[0] == key)
+        tv = Adw.ToolbarView(); tv.add_top_bar(Adw.HeaderBar()); tv.set_content(build(self))
+        self.split.set_content(Adw.NavigationPage(title=title, child=tv))
+        self.split.set_show_content(True)
+        idx = [c[0] for c in CATEGORIES].index(key); self.list.select_row(self.list.get_row_at_index(idx))
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.materialos.Settings", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    def do_command_line(self, cl):
+        self.activate(); args = cl.get_arguments()[1:]
+        if args and any(c[0] == args[0] for c in CATEGORIES): self.props.active_window.open(args[0])
+        return 0
+    def do_activate(self):
+        if not self.props.active_window:
+            css = Gtk.CssProvider(); css.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Win(self)
+        self.props.active_window.present()
+
+if __name__ == "__main__":
+    import sys; App().run(sys.argv)

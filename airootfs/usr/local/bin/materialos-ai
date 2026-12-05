@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""MaterialOS Assistant backend.
+
+  materialos-ai "question"     stream an answer as JSON lines: {"t": "..."} chunks, then {"done": true} or {"error": "..."}
+  materialos-ai --reset        forget the conversation
+  materialos-ai --set-key      read a Google AI API key on stdin and store it (0600)
+  materialos-ai --status       print {"provider", "model", "ready"}
+
+Providers (in ~/.config/materialos/ai.json):
+  {"provider": "gemini", "model": "gemini-2.5-flash"}   Google AI (Gemini API); key from aistudio.google.com
+  {"provider": "local",  "model": "llama3.2"}           Ollama on this computer, nothing leaves the PC
+"""
+import json, os, sys, urllib.request, urllib.error
+
+CFG_DIR = os.path.expanduser("~/.config/materialos")
+STATE = os.path.expanduser("~/.local/state/materialos")
+CFG = os.path.join(CFG_DIR, "ai.json")
+KEY = os.path.join(CFG_DIR, "ai-key")
+HIST = os.path.join(STATE, "ai-history.json")
+MAX_TURNS = 20
+SYSTEM = ("You are the MaterialOS Assistant, built into MaterialOS, an Arch Linux desktop with Hyprland and a Material You "
+          "design. Help with questions and with using the computer. Keep answers short and friendly. Useful facts: "
+          "Super opens the app drawer, Super+N Quick Settings, Super+L locks, Super+S opens Software (Flathub apps), "
+          "settings live in the Settings app. When suggesting terminal commands, explain what they do and never run them yourself.")
+
+
+def out(**o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+
+
+def load(path, default):
+    try: return json.load(open(path))
+    except (OSError, ValueError): return default
+
+
+def config():
+    c = {"provider": "gemini", "model": "gemini-2.5-flash", "local_model": "llama3.2"}
+    c.update(load(CFG, {}))
+    return c
+
+
+def api_key():
+    k = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if k: return k
+    try: return open(KEY).read().strip()
+    except OSError: return ""
+
+
+def gemini(c, history):
+    key = api_key()
+    if not key:
+        raise RuntimeError("No Google AI key yet. Add one in Settings → Assistant (free at aistudio.google.com).")
+    body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
+            "contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["text"]}]} for m in history]}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{c['model']}:streamGenerateContent?alt=sse"
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", "x-goog-api-key": key})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data:"): continue
+            d = json.loads(line[5:])
+            cand = (d.get("candidates") or [{}])[0]
+            for p in cand.get("content", {}).get("parts", []):
+                if p.get("text") and not p.get("thought"): yield p["text"]
+            if cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST"):
+                yield "\n\n(Google’s safety filter stopped this answer.)"
+
+
+def local(c, history):
+    body = {"model": c["local_model"], "stream": True,
+            "messages": [{"role": "system", "content": SYSTEM}] + [{"role": m["role"], "content": m["text"]} for m in history]}
+    req = urllib.request.Request("http://127.0.0.1:11434/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        r = urllib.request.urlopen(req, timeout=300)
+    except urllib.error.URLError:
+        raise RuntimeError("The local model isn’t running. Turn it on in Settings → Assistant.")
+    with r:
+        for raw in r:
+            d = json.loads(raw)
+            if d.get("message", {}).get("content"): yield d["message"]["content"]
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True); os.makedirs(CFG_DIR, exist_ok=True)
+    a = sys.argv[1:]
+    if a == ["--reset"]:
+        if os.path.exists(HIST): os.remove(HIST)
+        return
+    if a == ["--set-key"]:
+        k = sys.stdin.read().strip()
+        fd = os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f: f.write(k)
+        return
+    c = config()
+    if a == ["--status"]:
+        print(json.dumps({"provider": c["provider"], "model": c["model"] if c["provider"] == "gemini" else c["local_model"],
+                          "ready": bool(api_key()) if c["provider"] == "gemini" else True}))
+        return
+    prompt = " ".join(a).strip() or sys.stdin.read().strip()
+    if not prompt: out(error="Nothing to ask"); return
+    history = load(HIST, [])[-MAX_TURNS * 2:] + [{"role": "user", "text": prompt}]
+    reply = ""
+    try:
+        for t in (gemini if c["provider"] == "gemini" else local)(c, history):
+            reply += t; out(t=t)
+    except urllib.error.HTTPError as e:
+        msg = {400: "Google AI rejected the request (check the model name in Settings).", 401: "Google AI key isn’t valid.",
+               403: "Google AI key isn’t allowed to use this model.", 429: "Google AI rate limit reached. Try again in a minute."}
+        out(error=msg.get(e.code, f"Google AI error {e.code}")); return
+    except (RuntimeError, urllib.error.URLError, TimeoutError) as e:
+        out(error=str(getattr(e, "reason", e))); return
+    history.append({"role": "assistant", "text": reply})
+    json.dump(history[-MAX_TURNS * 2:], open(HIST, "w"))
+    out(done=True)
+
+
+if __name__ == "__main__":
+    main()

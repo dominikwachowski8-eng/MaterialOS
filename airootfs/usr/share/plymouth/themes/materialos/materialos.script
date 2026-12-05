@@ -1,0 +1,62 @@
+// MaterialOS boot splash: M3 circular indeterminate indicator (rotating arc that grows/shrinks)
+Window.SetBackgroundTopColor(0.078, 0.071, 0.094);     // surface #141218
+Window.SetBackgroundBottomColor(0.078, 0.071, 0.094);
+
+W = Window.GetWidth(); H = Window.GetHeight();
+
+logo.image = Image("logo.png");
+logo.sprite = Sprite(logo.image);
+logo.sprite.SetPosition(W / 2 - logo.image.GetWidth() / 2, H / 2 - logo.image.GetHeight() - 40, 1);
+
+// 12 pre-rendered arc lengths (spinner-00 .. spinner-11), rotated continuously
+for (i = 0; i < 12; i++) arcs[i] = Image("spinner-" + (i < 10 ? "0" + i : i) + ".png");
+spin.sprite = Sprite();
+spin.sprite.SetZ(2);
+frame = 0;
+
+fun refresh() {
+    frame++;
+    // arc length oscillates (M3: 1333ms grow/shrink cycle), whole arc rotates
+    phase = frame % 80;
+    idx = Math.Int((phase < 40 ? phase : 80 - phase) * 11 / 40);
+    angle = frame * 0.09 + (phase < 40 ? 0 : (phase - 40) * 0.08);
+    img = arcs[idx].Rotate(angle);
+    spin.sprite.SetImage(img);
+    spin.sprite.SetPosition(W / 2 - img.GetWidth() / 2, H * 0.72 - img.GetHeight() / 2, 2);
+}
+Plymouth.SetRefreshFunction(refresh);
+
+// ---- LUKS password prompt: pill field + dots ----
+pill.image = Image("entry.png");
+pill.sprite = Sprite(); pill.sprite.SetZ(3);
+dot.image = Image("dot.png");
+prompt.sprite = Sprite(); prompt.sprite.SetZ(4);
+dots = [];
+
+fun display_password(promptText, bullets) {
+    pill.sprite.SetImage(pill.image);
+    px = W / 2 - pill.image.GetWidth() / 2; py = H * 0.72 - pill.image.GetHeight() / 2;
+    pill.sprite.SetPosition(px, py, 3);
+    prompt.sprite.SetImage(Image.Text(promptText, 0.79, 0.77, 0.82, 1, "Roboto 12"));
+    prompt.sprite.SetPosition(W / 2 - prompt.sprite.GetImage().GetWidth() / 2, py - 36, 4);
+    for (i = 0; i < 32; i++) {
+        if (!dots[i]) dots[i] = Sprite(dot.image);
+        dots[i].SetPosition(px + 28 + i * 18, py + pill.image.GetHeight() / 2 - dot.image.GetHeight() / 2, 5);
+        dots[i].SetOpacity(i < bullets ? 1 : 0);
+    }
+    spin.sprite.SetOpacity(0);
+}
+fun display_normal() {
+    pill.sprite.SetOpacity(0); prompt.sprite.SetOpacity(0);
+    for (i = 0; dots[i]; i++) dots[i].SetOpacity(0);
+    spin.sprite.SetOpacity(1);
+}
+Plymouth.SetDisplayPasswordFunction(display_password);
+Plymouth.SetDisplayNormalFunction(display_normal);
+
+msg.sprite = Sprite(); msg.sprite.SetZ(6);
+fun message(text) {
+    msg.sprite.SetImage(Image.Text(text, 0.79, 0.77, 0.82, 1, "Roboto 11"));
+    msg.sprite.SetPosition(W / 2 - msg.sprite.GetImage().GetWidth() / 2, H - 60, 6);
+}
+Plymouth.SetMessageFunction(message);
